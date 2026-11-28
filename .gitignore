@@ -1,0 +1,33 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.key
+*api-key*.json
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Datasets, models, renders, eval outputs
+dataset_raw/
+dataset_preview/
+distil_data/
+distil_data_*/
+slm_*/
+eval_results/
+eval_results_*/
+renders/
+clickhouse_data/
+voice_cache/
+*.tar
+*.safetensors
+*.gguf
+*.bin
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

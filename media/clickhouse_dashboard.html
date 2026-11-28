@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>RoboHack — Offline ClickHouse (chDB) VLA Telemetry</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#fadb14; --blue:#58a6ff; --green:#3fb950; }
+  body { margin:0; padding:28px; background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif; }
+  h1 { margin:0 0 6px; font-size:26px; display:flex; align-items:center; gap:10px; }
+  .badge { font-size:12px; background:#2b2300; color:var(--accent); border:1px solid #665500; padding:3px 9px; border-radius:999px; }
+  .sub { color:var(--muted); margin-bottom:22px; font-size:14px; }
+  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:22px; }
+  .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  .kpi .lbl { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:0.05em; }
+  .kpi .val { font-size:28px; font-weight:700; margin-top:6px; color:var(--accent); }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:18px; }
+  .card h2 { margin:0 0 12px; font-size:17px; color:var(--blue); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:600; }
+  tr:hover td { background:#1c2128; }
+  .bar-row { display:flex; align-items:center; gap:12px; margin:7px 0; font-size:13px; }
+  .bar-label { width:170px; font-family:ui-monospace,monospace; color:var(--fg); }
+  .bar-track { flex:1; background:#21262d; height:12px; border-radius:6px; overflow:hidden; }
+  .bar-fill { background:linear-gradient(90deg,var(--accent),var(--green)); height:100%; }
+  .bar-val { width:110px; text-align:right; color:var(--muted); font-family:ui-monospace,monospace; }
+</style>
+</head>
+<body>
+  <h1>RoboHack Telemetry & Distillation Analytics <span class="badge">ClickHouse chDB • 100% Offline</span></h1>
+  <div class="sub">Real-time SQL analytics over MuJoCo manipulation episodes, tool-calling traces, placement accuracy (mm), and Distil Labs student vs. frontier baselines.</div>
+  <div class="kpis">
+    <div class="kpi"><div class="lbl">Logged Episodes</div><div class="val">383</div></div>
+    <div class="kpi"><div class="lbl">Tool-Calling Steps</div><div class="val">4162</div></div>
+    <div class="kpi"><div class="lbl">Evaluated Models</div><div class="val">17</div></div>
+    <div class="kpi"><div class="lbl">Cloud Teacher Spend</div><div class="val">$38.49</div></div>
+  </div>
+  <div class="card">
+    <h2>1. Held-Out Benchmark Leaderboards (Simple / Hard / OOD)</h2>
+    <table><thead><tr><th>Suite</th><th>Model</th><th>Tasks</th><th>Passed</th><th>Avg Score</th><th>Avg Steps</th><th>Latency (s)</th><th>Median Err (mm)</th><th>Cost ($)</th></tr></thead><tbody><tr><td>eval_hard</td><td>claude_opus_55</td><td>3</td><td>3</td><td>1</td><td>19.3</td><td>4.02</td><td>1.4</td><td>0</td></tr><tr><td>eval_hard</td><td>claude_sonnet_55</td><td>3</td><td>2</td><td>0.67</td><td>22.3</td><td>3.15</td><td>6.4</td><td>0</td></tr><tr><td>eval_hard</td><td>qwen35_2b_v2</td><td>3</td><td>0</td><td>0.25</td><td>19.7</td><td>3.34</td><td>67.9</td><td>0</td></tr><tr><td>eval_hard</td><td>qwen35_4b_v1</td><td>3</td><td>0</td><td>0.17</td><td>21.3</td><td>5.45</td><td>348.8</td><td>0</td></tr><tr><td>eval_hard</td><td>inkling_3090</td><td>3</td><td>0</td><td>0.17</td><td>25.3</td><td>5.51</td><td>438.5</td><td>0</td></tr><tr><td>eval_hard</td><td>qwen35_4b_v2</td><td>3</td><td>0</td><td>0.17</td><td>19</td><td>7.05</td><td>206.5</td><td>0</td></tr><tr><td>eval_ood</td><td>claude_sonnet_55</td><td>4</td><td>4</td><td>1</td><td>27</td><td>2.57</td><td>3.2</td><td>1.404</td></tr><tr><td>eval_ood</td><td>inkling_26b</td><td>4</td><td>1</td><td>0.5</td><td>30.5</td><td>8.52</td><td>96.1</td><td>0</td></tr><tr><td>eval_ood</td><td>qwen35_2b_v2</td><td>4</td><td>0</td><td>0.12</td><td>22.8</td><td>3.51</td><td>173.6</td><td>0</td></tr><tr><td>eval_ood</td><td>qwen35_4b_v2</td><td>4</td><td>0</td><td>0.12</td><td>25.5</td><td>6.36</td><td>130.3</td><td>0</td></tr><tr><td>eval_simple</td><td>qwen35_2b_v2</td><td>3</td><td>3</td><td>1</td><td>9.3</td><td>2.46</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>claude-sonnet-5-5</td><td>3</td><td>3</td><td>1</td><td>14</td><td>3.54</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>qwen35_4b_v2</td><td>3</td><td>3</td><td>1</td><td>9.7</td><td>5.05</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>inkling-2-mini:26b-a5b-nvfp4</td><td>3</td><td>3</td><td>1</td><td>10.3</td><td>7.35</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>qwen35_4b_v1</td><td>3</td><td>2</td><td>0.67</td><td>11</td><td>4.95</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>qwen35_4b_smoke</td><td>3</td><td>0</td><td>0.17</td><td>9.3</td><td>9.58</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>gemma4:e4b-mlx (think=false)</td><td>3</td><td>0</td><td>0.08</td><td>12.3</td><td>1.74</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>qwen3.5:4b (think=false)</td><td>3</td><td>0</td><td>0.08</td><td>11.3</td><td>1.81</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>gemma4:e4b-mlx (think=true)</td><td>3</td><td>0</td><td>0.08</td><td>9.7</td><td>3.1</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>qwen3.5:2b (think=false)</td><td>3</td><td>0</td><td>0</td><td>16</td><td>1.73</td><td>—</td><td>0</td></tr><tr><td>eval_simple</td><td>qwen3.5:4b (think=true)</td><td>1</td><td>0</td><td>0</td><td>4</td><td>11.63</td><td>—</td><td>0</td></tr></tbody></table>
+  </div>
+  <div class="card">
+    <h2>2. Multi-Task Data Flywheel & Teacher Performance (ClickHouse SQL Aggregation)</h2>
+    <table><thead><tr><th>Teacher</th><th>Task Type</th><th>Attempts</th><th>Succeeded</th><th>Success %</th><th>Avg Steps</th><th>Median Err (mm)</th><th>$/Episode</th></tr></thead><tbody><tr><td>claude-opus-5-5</td><td>arrange_2</td><td>2</td><td>2</td><td>100</td><td>26</td><td>3</td><td>1.97</td></tr><tr><td>claude-opus-5-5</td><td>stack_2</td><td>4</td><td>4</td><td>100</td><td>13.2</td><td>2.2</td><td>0.857</td></tr><tr><td>claude-sonnet-5-5</td><td>arrange_1</td><td>5</td><td>4</td><td>80</td><td>14.4</td><td>2.5</td><td>0.174</td></tr><tr><td>claude-sonnet-5-5</td><td>arrange_2</td><td>36</td><td>26</td><td>72.2</td><td>26.3</td><td>4.2</td><td>0.359</td></tr><tr><td>claude-sonnet-5-5</td><td>pick_cube</td><td>4</td><td>4</td><td>100</td><td>8.5</td><td>—</td><td>0.089</td></tr><tr><td>claude-sonnet-5-5</td><td>stack_2</td><td>37</td><td>29</td><td>78.4</td><td>15.8</td><td>5.5</td><td>0.215</td></tr><tr><td>claude-sonnet-5-5</td><td>stack_3</td><td>22</td><td>21</td><td>95.5</td><td>25.6</td><td>—</td><td>0.345</td></tr><tr><td>inkling-2-mini:26b</td><td>arrange_1</td><td>119</td><td>63</td><td>52.9</td><td>13.6</td><td>39.4</td><td>0</td></tr><tr><td>inkling-2-mini:26b</td><td>arrange_2</td><td>13</td><td>2</td><td>15.4</td><td>27.3</td><td>177.4</td><td>0</td></tr><tr><td>inkling-2-mini:26b</td><td>pick_cube</td><td>44</td><td>25</td><td>56.8</td><td>7.2</td><td>—</td><td>0</td></tr><tr><td>inkling-2-mini:26b</td><td>stack_2</td><td>22</td><td>6</td><td>27.3</td><td>16.5</td><td>93.1</td><td>0</td></tr><tr><td>inkling-2-mini:26b</td><td>stack_3</td><td>10</td><td>2</td><td>20</td><td>27.3</td><td>—</td><td>0</td></tr></tbody></table>
+  </div>
+  <div class="card">
+    <h2>3. Tool-Calling Distribution (<code>robohack.steps</code>)</h2>
+    <div class='bar-row'><span class='bar-label'>move_to</span><div class='bar-track'><div class='bar-fill' style='width:100.0%'></div></div><span class='bar-val'>1857 (44.6%)</span></div><div class='bar-row'><span class='bar-label'>project_image_point</span><div class='bar-track'><div class='bar-fill' style='width:50.7%'></div></div><span class='bar-val'>941 (22.6%)</span></div><div class='bar-row'><span class='bar-label'>set_gripper</span><div class='bar-track'><div class='bar-fill' style='width:35.8%'></div></div><span class='bar-val'>665 (16%)</span></div><div class='bar-row'><span class='bar-label'>look_overhead</span><div class='bar-track'><div class='bar-fill' style='width:12.9%'></div></div><span class='bar-val'>240 (5.8%)</span></div><div class='bar-row'><span class='bar-label'>done</span><div class='bar-track'><div class='bar-fill' style='width:12.6%'></div></div><span class='bar-val'>234 (5.6%)</span></div><div class='bar-row'><span class='bar-label'>look_at_scene</span><div class='bar-track'><div class='bar-fill' style='width:8.1%'></div></div><span class='bar-val'>150 (3.6%)</span></div><div class='bar-row'><span class='bar-label'>look_wrist</span><div class='bar-track'><div class='bar-fill' style='width:3.8%'></div></div><span class='bar-val'>71 (1.7%)</span></div><div class='bar-row'><span class='bar-label'>invalid_json</span><div class='bar-track'><div class='bar-fill' style='width:0.2%'></div></div><span class='bar-val'>4 (0.1%)</span></div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,24 @@
+base:
+  task: question-answering
+  visual_task: true
+  enable_thinking: false
+  variable_system_prompt: false
+  student_model_name: Qwen3.5-4B
+  teacher_model_name: zai.glm-5.3-flash-low-thinking
+  random_seed: 123
+
+evaluation:
+  llm_as_a_judge_model_name: zai.glm-5.3-flash-low-thinking
+
+trace_processing:
+  teacher_model_name: zai.glm-5.3-flash-low-thinking
+  observation_format: openai_messages_with_images
+
+synthgen:
+  output_is_json: true
+  teacher_temperature: 0.6
+
+tuning:
+  num_train_epochs: 4
+  max_completion_length: 1024
+  rlvr_dataset_size: 0.0

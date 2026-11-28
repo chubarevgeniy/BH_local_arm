@@ -190,7 +190,7 @@ def call_model_with_usage(
             ],
             "generationConfig": {
                 "temperature": 0.1,
-                "maxOutputTokens": num_predict,
+                "maxOutputTokens": max(num_predict, 8192),
                 "responseMimeType": "application/json",
             },
         }

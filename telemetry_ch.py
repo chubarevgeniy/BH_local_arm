@@ -396,6 +396,8 @@ def ingest_all(db_path: Path = DEFAULT_DB_PATH, reset: bool = True) -> dict[str,
             default_model, default_backend, suite = "claude-sonnet-5-5", "anthropic", "collect_mixed"
         elif "opus" in jf.name:
             default_model, default_backend, suite = "claude-opus-5-5", "anthropic", "collect_hard"
+        elif "gemini" in jf.name:
+            default_model, default_backend, suite = "gemini-4", "gemini", "collect_mixed"
         elif "hard" in jf.name:
             default_model, default_backend, suite = "inkling-2-mini:26b", "ollama", "collect_hard"
         else:
@@ -412,7 +414,7 @@ def ingest_all(db_path: Path = DEFAULT_DB_PATH, reset: bool = True) -> dict[str,
                 seed = int(d.get("seed", line_no))
                 task_type = str(d.get("task_type") or ("pick_cube" if d.get("scene") == "pick" else "arrange_1"))
                 source = str(d.get("source") or default_model)
-                model = re.sub(r"^(anthropic|openai|ollama):", "", source)
+                model = re.sub(r"^(anthropic|openai|ollama|gemini):", "", source)
                 if model == "inkling":
                     model = "inkling-2-mini:26b"
                 elif model.startswith("inkling-2-mini"):

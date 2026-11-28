@@ -551,6 +551,54 @@ def log_episode_live(
         print(f"[telemetry_ch] live log warning: {exc}", file=sys.stderr)
 
 
+CANONICAL_MODEL_SQL = """
+    multiIf(
+        model IN ('claude_opus_55', 'claude-opus-5-5'), 'claude-opus-5-5',
+        model IN ('claude_sonnet_55', 'claude-sonnet-5-5'), 'claude-sonnet-5-5',
+        model IN ('gemini_4_hydrogen', 'gemini-4-hydrogen'), 'gemini-4-hydrogen',
+        model IN ('inkling_26b', 'inkling_3090', 'inkling-2-mini:26b-a5b-nvfp4', 'inkling-2-mini:26b'), 'inkling-2-mini:26b',
+        model
+    )
+"""
+
+UNIFIED_LEADERBOARD_SQL = f"""
+    WITH
+        {CANONICAL_MODEL_SQL} AS canon_model,
+        multiIf(
+            suite = 'eval_ood', 'ood',
+            suite = 'eval_hard' OR (suite LIKE 'collect_%' AND task_type IN ('stack_2', 'arrange_2', 'stack_3')), 'hard',
+            'simple'
+        ) AS tier
+    SELECT
+        canon_model AS model,
+        countIf(tier = 'ood') AS ood_n,
+        countIf(tier = 'ood' AND success = 1) AS ood_ok,
+        if(ood_n > 0, round(100.0 * ood_ok / ood_n, 1), NULL) AS ood_pct,
+        countIf(tier = 'hard') AS hard_n,
+        countIf(tier = 'hard' AND success = 1) AS hard_ok,
+        if(hard_n > 0, round(100.0 * hard_ok / hard_n, 1), NULL) AS hard_pct,
+        countIf(tier = 'simple') AS simple_n,
+        countIf(tier = 'simple' AND success = 1) AS simple_ok,
+        if(simple_n > 0, round(100.0 * simple_ok / simple_n, 1), NULL) AS simple_pct,
+        round(avg(avg_latency_s), 2) AS avg_latency_s,
+        round(sum(cost_usd), 2) AS total_cost_usd
+    FROM robohack.episodes FINAL
+    GROUP BY canon_model
+    ORDER BY
+        coalesce(ood_pct, -1) DESC,
+        coalesce(hard_pct, -1) DESC,
+        coalesce(simple_pct, -1) DESC,
+        avg_latency_s ASC,
+        total_cost_usd ASC
+"""
+
+
+def _fmt_tier_cell(pct: Any, ok: Any, n: Any) -> str:
+    if pct is None or not n:
+        return "—"
+    return f"{float(pct):.1f}% ({int(ok)}/{int(n)})"
+
+
 def run_sql_json(sess: chs.Session, sql: str) -> list[dict[str, Any]]:
     raw = sess.query(sql, "JSONEachRow").data().strip()
     if not raw:
@@ -562,13 +610,13 @@ def print_report(db_path: Path = DEFAULT_DB_PATH) -> None:
     sess = get_session(db_path)
     totals = run_sql_json(
         sess,
-        """
+        f"""
         SELECT
             count() AS episodes,
-            (SELECT count() FROM robohack.steps) AS total_steps,
-            countDistinct(model) AS models,
+            (SELECT count() FROM robohack.steps FINAL) AS total_steps,
+            countDistinct({CANONICAL_MODEL_SQL}) AS models,
             round(sum(cost_usd), 2) AS total_cost_usd
-        FROM robohack.episodes
+        FROM robohack.episodes FINAL
         """,
     )[0]
     print(
@@ -577,24 +625,18 @@ def print_report(db_path: Path = DEFAULT_DB_PATH) -> None:
         f"Models: {totals['models']} | Total Cloud Spend: ${totals['total_cost_usd']:.2f}\n"
     )
 
-    print("--- 1. Held-Out Evaluation Leaderboards (Simple / Hard / OOD) ---")
+    print("--- 1. Unified Model Leaderboard (Sorted: OOD % → Hard % → Simple % → Latency → Total Cost) ---")
     print(
         sess.query(
-            """
+            f"""
             SELECT
-                suite,
                 model,
-                count() AS tasks,
-                countIf(success = 1) AS passed,
-                round(avg(score), 2) AS avg_score,
-                round(avg(steps), 1) AS avg_steps,
-                round(avg(avg_latency_s), 2) AS lat_s,
-                round(quantile(0.5)(placement_err_mm), 1) AS med_err_mm,
-                round(sum(cost_usd), 3) AS cost_usd
-            FROM robohack.episodes
-            WHERE suite LIKE 'eval_%'
-            GROUP BY suite, model
-            ORDER BY suite ASC, avg_score DESC, lat_s ASC
+                if(ood_n > 0, concat(toString(ood_pct), '% (', toString(ood_ok), '/', toString(ood_n), ')'), '—') AS ood_pct,
+                if(hard_n > 0, concat(toString(hard_pct), '% (', toString(hard_ok), '/', toString(hard_n), ')'), '—') AS hard_pct,
+                if(simple_n > 0, concat(toString(simple_pct), '% (', toString(simple_ok), '/', toString(simple_n), ')'), '—') AS simple_pct,
+                avg_latency_s AS lat_s,
+                total_cost_usd AS total_cost
+            FROM ({UNIFIED_LEADERBOARD_SQL})
             """,
             "PrettyCompact",
         ).data()
@@ -663,34 +705,28 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
     sess = get_session(db_path)
     totals = run_sql_json(
         sess,
-        """
+        f"""
         SELECT
             count() AS episodes,
-            (SELECT count() FROM robohack.steps) AS total_steps,
-            countDistinct(model) AS models,
+            (SELECT count() FROM robohack.steps FINAL) AS total_steps,
+            countDistinct({CANONICAL_MODEL_SQL}) AS models,
             countIf(success = 1) AS total_ok,
             round(sum(cost_usd), 2) AS total_cost_usd
-        FROM robohack.episodes
+        FROM robohack.episodes FINAL
         """,
     )[0]
-    eval_rows = run_sql_json(
-        sess,
-        """
-        SELECT
-            suite, model,
-            count() AS tasks,
-            countIf(success = 1) AS passed,
-            round(avg(score), 2) AS avg_score,
-            round(avg(steps), 1) AS avg_steps,
-            round(avg(avg_latency_s), 2) AS lat_s,
-            round(quantile(0.5)(placement_err_mm), 1) AS med_err_mm,
-            round(sum(cost_usd), 3) AS cost_usd
-        FROM robohack.episodes
-        WHERE suite LIKE 'eval_%'
-        GROUP BY suite, model
-        ORDER BY suite ASC, avg_score DESC, lat_s ASC
-        """,
-    )
+    raw_lb_rows = run_sql_json(sess, UNIFIED_LEADERBOARD_SQL)
+    leaderboard_rows = [
+        {
+            "model": r["model"],
+            "ood": _fmt_tier_cell(r.get("ood_pct"), r.get("ood_ok"), r.get("ood_n")),
+            "hard": _fmt_tier_cell(r.get("hard_pct"), r.get("hard_ok"), r.get("hard_n")),
+            "simple": _fmt_tier_cell(r.get("simple_pct"), r.get("simple_ok"), r.get("simple_n")),
+            "avg_latency_s": f"{float(r['avg_latency_s']):.2f}s",
+            "total_cost_usd": f"${float(r['total_cost_usd']):.2f}",
+        }
+        for r in raw_lb_rows
+    ]
     collect_rows = run_sql_json(
         sess,
         """
@@ -795,8 +831,8 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
     </div>
   </div>
   <div class="card">
-    <h2>1. Held-Out Benchmark Leaderboards (Simple / Hard / OOD)</h2>
-    {render_table(eval_rows, [("suite","Suite"),("model","Model"),("tasks","Tasks"),("passed","Passed"),("avg_score","Avg Score"),("avg_steps","Avg Steps"),("lat_s","Latency (s)"),("med_err_mm","Median Err (mm)"),("cost_usd","Cost ($)")])}
+    <h2>1. Unified Model Leaderboard (Sorted: OOD % &rarr; Hard % &rarr; Simple % &rarr; Avg Latency &rarr; Total Cost)</h2>
+    {render_table(leaderboard_rows, [("model","Model"),("ood","OOD %"),("hard","Hard %"),("simple","Simple %"),("avg_latency_s","Avg Latency (s)"),("total_cost_usd","Total Cost ($)")])}
   </div>
   <div class="card">
     <h2>2. Multi-Task Data Flywheel & Teacher Performance (ClickHouse SQL Aggregation)</h2>

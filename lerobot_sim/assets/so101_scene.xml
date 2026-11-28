@@ -1,0 +1,92 @@
+<?xml version="1.0" ?>
+<!-- LeRobot SO-101 Tabletop Manipulation Scene for RoboHack
+     Front camera geometry (user-specified hardware rig):
+       - Height above tabletop: z = 0.30 m (30 cm)
+       - Distance from robot base (0, 0, 0): x = 0.50 m (50 cm), y = 0.0 m
+       - Pitch: 45 degrees downward -> optical center ray hits tabletop at (0.20, 0.0, 0.0)
+       - Optics: OV9732 / LeRobot USB webcam kit (fovy = 65 deg @ 640x480 -> ~81 deg HFOV / ~95 deg DFOV)
+-->
+<mujoco model="lerobot_so101_tabletop">
+  <option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+
+  <include file="so101_follower_camera.xml"/>
+
+  <visual>
+    <headlight diffuse="0.42 0.42 0.42" ambient="0.25 0.25 0.25" specular="0.08 0.08 0.08"/>
+    <global offwidth="1280" offheight="960" azimuth="140" elevation="-25"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.80 0.85 0.92" rgb2="0.45 0.52 0.60" width="512" height="512"/>
+    <texture type="2d" name="table_tex" builtin="checker" rgb1="0.62 0.60 0.56" rgb2="0.58 0.56 0.52" width="256" height="256"/>
+    <material name="table_mat" texture="table_tex" texrepeat="6 6" specular="0.06" shininess="0.1" reflectance="0.02"/>
+    <material name="mat_cube_red" rgba="0.88 0.14 0.14 1" specular="0.2" shininess="0.3"/>
+    <material name="mat_cube_blue" rgba="0.14 0.40 0.92 1" specular="0.2" shininess="0.3"/>
+    <material name="mat_cube_purple" rgba="0.62 0.22 0.85 1" specular="0.2" shininess="0.3"/>
+    <material name="mat_pad_red" rgba="0.88 0.20 0.20 0.85"/>
+    <material name="mat_pad_purple" rgba="0.62 0.26 0.85 0.85"/>
+    <material name="mat_pad_green" rgba="0.10 0.48 0.22 0.90"/>
+    <material name="mat_cam_stand" rgba="0.20 0.22 0.25 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.25 0.20 1.40" dir="-0.1 -0.1 -1" diffuse="0.48 0.48 0.48" specular="0.12 0.12 0.12" directional="true"/>
+    <light pos="0.30 -0.35 1.10" dir="-0.1 0.2 -1" diffuse="0.22 0.22 0.22" directional="true"/>
+
+    <!-- Matte laboratory tabletop surface at z = 0 -->
+    <geom name="table_top" type="box" pos="0.22 0.0 -0.025" size="0.55 0.45 0.025"
+          material="table_mat" friction="1.2 0.01 0.005" condim="4"/>
+
+    <!-- Workspace boundary visual reference frame on the table (subtle thin border lines) -->
+    <geom name="ws_line_f" type="box" pos="0.35 0.0 0.0004" size="0.0015 0.19 0.0004" contype="0" conaffinity="0" rgba="0.55 0.55 0.55 0.45"/>
+    <geom name="ws_line_b" type="box" pos="0.13 0.0 0.0004" size="0.0015 0.19 0.0004" contype="0" conaffinity="0" rgba="0.55 0.55 0.55 0.45"/>
+    <geom name="ws_line_l" type="box" pos="0.24 0.19 0.0004" size="0.11 0.0015 0.0004" contype="0" conaffinity="0" rgba="0.55 0.55 0.55 0.45"/>
+    <geom name="ws_line_r" type="box" pos="0.24 -0.19 0.0004" size="0.11 0.0015 0.0004" contype="0" conaffinity="0" rgba="0.55 0.55 0.55 0.45"/>
+
+    <!-- Front Camera: height 30 cm, 50 cm from robot base (0,0,0), tilted 45 deg down, OV9732 optics (fovy=65 deg @ 640x480) -->
+    <camera name="front" pos="0.50 0.0 0.30" xyaxes="0 1 0 -0.707107 0 0.707107" fovy="65"/>
+
+    <!-- Debug 3/4 view camera (not exposed to agent) -->
+    <camera name="side_debug" pos="0.34 -0.52 0.38" xyaxes="0.92 0.39 0 -0.22 0.52 0.82" fovy="52"/>
+
+    <!-- Target pads (5.6 cm x 5.6 cm flat visual pads, movable via mocap bodies) -->
+    <body name="pad_red" pos="0.24 -0.10 0.001" mocap="true">
+      <geom name="pad_red_geom" type="box" size="0.028 0.028 0.001" contype="0" conaffinity="0" material="mat_pad_red"/>
+    </body>
+    <body name="pad_purple" pos="0.24 0.10 0.001" mocap="true">
+      <geom name="pad_purple_geom" type="box" size="0.028 0.028 0.001" contype="0" conaffinity="0" material="mat_pad_purple"/>
+    </body>
+    <body name="pad_green" pos="2.0 2.0 -1.0" mocap="true">
+      <geom name="pad_green_geom" type="box" size="0.028 0.028 0.001" contype="0" conaffinity="0" material="mat_pad_green"/>
+    </body>
+
+    <!-- Graspable 3.0 cm cubes (ideal scale for SO-101 6.4 cm max jaw opening) -->
+    <body name="block_red" pos="0.22 -0.05 0.015">
+      <freejoint name="block_red_joint"/>
+      <geom name="block_red_geom" type="box" size="0.015 0.015 0.015" mass="0.035"
+            material="mat_cube_red" condim="4" friction="1.8 0.02 0.01"
+            solref="0.012 1" solimp="0.95 0.99 0.001"/>
+    </body>
+    <body name="block_blue" pos="0.22 0.05 0.015">
+      <freejoint name="block_blue_joint"/>
+      <geom name="block_blue_geom" type="box" size="0.015 0.015 0.015" mass="0.035"
+            material="mat_cube_blue" condim="4" friction="1.8 0.02 0.01"
+            solref="0.012 1" solimp="0.95 0.99 0.001"/>
+    </body>
+    <body name="block_purple" pos="2.0 2.0 0.015">
+      <freejoint name="block_purple_joint"/>
+      <geom name="block_purple_geom" type="box" size="0.015 0.015 0.015" mass="0.035"
+            material="mat_cube_purple" condim="4" friction="1.8 0.02 0.01"
+            solref="0.012 1" solimp="0.95 0.99 0.001"/>
+    </body>
+  </worldbody>
+
+  <sensor>
+    <framepos name="block_red_pos" objtype="body" objname="block_red"/>
+    <framepos name="block_blue_pos" objtype="body" objname="block_blue"/>
+    <framepos name="block_purple_pos" objtype="body" objname="block_purple"/>
+    <framepos name="pad_red_pos" objtype="body" objname="pad_red"/>
+    <framepos name="pad_purple_pos" objtype="body" objname="pad_purple"/>
+    <framepos name="pad_green_pos" objtype="body" objname="pad_green"/>
+  </sensor>
+</mujoco>

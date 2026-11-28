@@ -35,7 +35,7 @@ import os
 import random
 import threading
 import time
-import urllib.request
+import urllib.parse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -45,7 +45,14 @@ import numpy as np
 from PIL import Image
 
 from collect_dataset import COLOR_MAP, apply_arrange_jitter
-from eval_agent import ANTHROPIC_URL, OLLAMA_URL, SYSTEM_PROMPT, parse_json_response
+from eval_agent import (
+    ANTHROPIC_URL,
+    OLLAMA_URL,
+    SYSTEM_PROMPT,
+    parse_json_response,
+    safe_http_post_json,
+    validate_model_id,
+)
 from sim_tools import RobotToolEnv
 
 # Unified system prompt compatible with BOTH simple and hard stacking/multi-cube tasks
@@ -119,17 +126,16 @@ def call_model_with_usage(
                 }
             ],
         }
-        req = urllib.request.Request(
+        out = safe_http_post_json(
             os.environ.get("ANTHROPIC_API_URL", ANTHROPIC_URL),
-            data=json.dumps(payload).encode("utf-8"),
+            payload,
             headers={
                 "Content-Type": "application/json",
                 "x-api-key": api_key,
                 "anthropic-version": "2023-06-01",
             },
+            timeout=timeout,
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            out = json.loads(resp.read().decode("utf-8"))
         dt = time.time() - t0
         text = "\n".join(b.get("text", "") for b in out.get("content", []) if b.get("type") == "text")
         usage = out.get("usage", {})
@@ -156,13 +162,12 @@ def call_model_with_usage(
                 },
             ],
         }
-        req = urllib.request.Request(
+        out = safe_http_post_json(
             url,
-            data=json.dumps(payload).encode("utf-8"),
+            payload,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+            timeout=timeout,
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            out = json.loads(resp.read().decode("utf-8"))
         dt = time.time() - t0
         msg = out["choices"][0]["message"]
         return msg.get("content") or "", dt, out.get("usage", {}), 0.0
@@ -171,9 +176,10 @@ def call_model_with_usage(
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment/.env")
+        safe_model = validate_model_id(model)
         url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            f"?key={api_key}"
+            f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
+            f"?key={urllib.parse.quote(api_key, safe='')}"
         )
         payload = {
             "systemInstruction": {"parts": [{"text": UNIFIED_SYSTEM_PROMPT}]},
@@ -192,13 +198,12 @@ def call_model_with_usage(
                 "responseMimeType": "application/json",
             },
         }
-        req = urllib.request.Request(
+        out = safe_http_post_json(
             url,
-            data=json.dumps(payload).encode("utf-8"),
+            payload,
             headers={"Content-Type": "application/json"},
+            timeout=timeout,
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            out = json.loads(resp.read().decode("utf-8"))
         dt = time.time() - t0
         cands = out.get("candidates") or []
         parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
@@ -227,13 +232,12 @@ def call_model_with_usage(
                 {"role": "user", "content": user_text, "images": [img_b64]},
             ],
         }
-        req = urllib.request.Request(
+        out = safe_http_post_json(
             OLLAMA_URL,
-            data=json.dumps(payload).encode("utf-8"),
+            payload,
             headers={"Content-Type": "application/json"},
+            timeout=timeout,
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            out = json.loads(resp.read().decode("utf-8"))
         dt = time.time() - t0
         msg = out.get("message", {})
         return msg.get("content") or "", dt, {}, 0.0

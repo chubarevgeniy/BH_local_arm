@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
 import time
-import urllib.request
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,62 @@ from sim_tools import RobotToolEnv
 OLLAMA_URL = "http://localhost:11434/api/chat"
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
+
+ALLOWED_API_HOSTS: frozenset[str] = frozenset(
+    {
+        "127.0.0.1",
+        "localhost",
+        "api.anthropic.com",
+        "api.openai.com",
+        "openrouter.ai",
+        "generativelanguage.googleapis.com",
+    }
+)
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def validate_model_id(model: str) -> str:
+    if not _SAFE_MODEL_RE.match(model) or ".." in model:
+        raise ValueError(f"Invalid model identifier: {model!r}")
+    return model
+
+
+def safe_http_post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: int = 180,
+) -> dict[str, Any]:
+    """Perform an SSRF-safe JSON POST request strictly to allowlisted API hosts."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_API_HOSTS:
+        raise ValueError(f"Blocked request to non-allowlisted host: {host!r}")
+    if parsed.scheme == "http" and host not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"Plaintext HTTP is only permitted for localhost, got: {host!r}")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    body = json.dumps(payload).encode("utf-8")
+    conn: http.client.HTTPConnection = (
+        http.client.HTTPSConnection(host, port, timeout=timeout)
+        if parsed.scheme == "https"
+        else http.client.HTTPConnection(host, port, timeout=timeout)
+    )
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            raise RuntimeError(f"HTTP {resp.status} from {host}: {raw[:300]}")
+        return json.loads(raw)
+    finally:
+        conn.close()
 
 
 def _load_dotenv() -> None:
@@ -190,14 +247,13 @@ def call_ollama(
             {"role": "user", "content": user_text, "images": [img_b64]},
         ],
     }
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        out = json.loads(resp.read().decode("utf-8"))
+    out = safe_http_post_json(
+        OLLAMA_URL,
+        payload,
+        headers={"Content-Type": "application/json"},
+        timeout=timeout,
+    )
     dt = time.time() - t0
     msg = out.get("message", {})
     return (msg.get("content") or "", msg.get("thinking") or "", dt)
@@ -236,18 +292,17 @@ def call_anthropic(
             }
         ],
     }
-    req = urllib.request.Request(
+    t0 = time.time()
+    out = safe_http_post_json(
         os.environ.get("ANTHROPIC_API_URL", ANTHROPIC_URL),
-        data=json.dumps(payload).encode("utf-8"),
+        payload,
         headers={
             "Content-Type": "application/json",
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         },
+        timeout=timeout,
     )
-    t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        out = json.loads(resp.read().decode("utf-8"))
     dt = time.time() - t0
     text_parts = [b.get("text", "") for b in out.get("content", []) if b.get("type") == "text"]
     think_parts = [b.get("thinking", "") for b in out.get("content", []) if b.get("type") == "thinking"]
@@ -285,17 +340,16 @@ def call_openai_compat(
             },
         ],
     }
-    req = urllib.request.Request(
+    t0 = time.time()
+    out = safe_http_post_json(
         url,
-        data=json.dumps(payload).encode("utf-8"),
+        payload,
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {key}",
         },
+        timeout=timeout,
     )
-    t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        out = json.loads(resp.read().decode("utf-8"))
     dt = time.time() - t0
     msg = out["choices"][0]["message"]
     return (msg.get("content") or "", msg.get("reasoning_content") or "", dt)
@@ -312,10 +366,11 @@ def call_gemini(
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment/.env")
+    safe_model = validate_model_id(model)
     img_b64 = base64.b64encode(img_bytes).decode("ascii")
     url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        f"?key={api_key}"
+        f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
+        f"?key={urllib.parse.quote(api_key, safe='')}"
     )
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -334,14 +389,13 @@ def call_gemini(
             "responseMimeType": "application/json",
         },
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        out = json.loads(resp.read().decode("utf-8"))
+    out = safe_http_post_json(
+        url,
+        payload,
+        headers={"Content-Type": "application/json"},
+        timeout=timeout,
+    )
     dt = time.time() - t0
     cands = out.get("candidates") or []
     parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
@@ -639,7 +693,8 @@ def run_episode(
         )
         final_goal_dist_cm = None
     else:
-        assert goal_pos is not None
+        if goal_pos is None:
+            raise RuntimeError("goal_pos must be initialized for placement tasks")
         final_goal_dist = float(np.linalg.norm(final_blk[:2] - goal_pos[:2]))
         final_goal_dist_cm = round(final_goal_dist * 100.0, 1)
         moved_block = bool(lifted_block or np.linalg.norm(final_blk[:2] - init_block_pos[:2]) > 0.04)

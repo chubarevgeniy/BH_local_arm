@@ -756,6 +756,9 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
   .bar-track {{ flex:1; background:#21262d; height:12px; border-radius:6px; overflow:hidden; }}
   .bar-fill {{ background:linear-gradient(90deg,var(--accent),var(--green)); height:100%; }}
   .bar-val {{ width:110px; text-align:right; color:var(--muted); font-family:ui-monospace,monospace; }}
+  .video-wrap {{ display:flex; flex-direction:column; align-items:center; gap:10px; }}
+  .video-wrap video {{ max-width:780px; width:100%; border-radius:10px; border:1px solid var(--border); background:#000; }}
+  .video-cap {{ color:var(--muted); font-size:13px; text-align:center; }}
 </style>
 </head>
 <body>
@@ -766,6 +769,15 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
     <div class="kpi"><div class="lbl">Tool-Calling Steps</div><div class="val">{totals['total_steps']}</div></div>
     <div class="kpi"><div class="lbl">Evaluated Models</div><div class="val">{totals['models']}</div></div>
     <div class="kpi"><div class="lbl">Cloud Teacher Spend</div><div class="val">${float(totals['total_cost_usd']):.2f}</div></div>
+  </div>
+  <div class="card">
+    <h2>Live MuJoCo Comparison: Base Qwen3.5-4B vs. Distil Labs Student vs. Claude Sonnet 5.5</h2>
+    <div class="video-wrap">
+      <video controls loop muted playsinline poster="comparison_3x3.png">
+        <source src="comparison_3x3.mp4" type="video/mp4" />
+      </video>
+      <div class="video-cap">3×3 deterministic MuJoCo replay using strictly 2 physical cameras + FK + pinhole ray projection (zero ground-truth leakage).</div>
+    </div>
   </div>
   <div class="card">
     <h2>1. Held-Out Benchmark Leaderboards (Simple / Hard / OOD)</h2>

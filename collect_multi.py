@@ -35,7 +35,6 @@ import os
 import random
 import threading
 import time
-import urllib.parse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -177,10 +176,7 @@ def call_model_with_usage(
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment/.env")
         safe_model = validate_model_id(model)
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
-            f"?key={urllib.parse.quote(api_key, safe='')}"
-        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
         payload = {
             "systemInstruction": {"parts": [{"text": UNIFIED_SYSTEM_PROMPT}]},
             "contents": [
@@ -201,7 +197,7 @@ def call_model_with_usage(
         out = safe_http_post_json(
             url,
             payload,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
             timeout=timeout,
         )
         dt = time.time() - t0

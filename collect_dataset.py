@@ -27,7 +27,7 @@ import mujoco
 import numpy as np
 from PIL import Image
 
-from eval_agent import SYSTEM_PROMPT, call_vlm, parse_json_response
+from eval_agent import SYSTEM_PROMPT, call_vlm, parse_json_response, validate_model_id
 from sim_tools import RobotToolEnv
 
 COLOR_MAP = {
@@ -384,12 +384,13 @@ def write_distil_bundle(raw_path: Path, distil_dir: Path, student_model: str) ->
         for r in test_rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
+    safe_student = validate_model_id(student_model)
     config_yaml = f"""base:
   task: question-answering
   visual_task: true
   enable_thinking: false
   variable_system_prompt: false
-  student_model_name: {student_model}
+  student_model_name: {safe_student}
   teacher_model_name: zai.glm-5.3-flash-low-thinking
   random_seed: 123
 
@@ -437,6 +438,18 @@ def main() -> None:
     parser.add_argument("--raw-path", type=Path, default=Path("dataset_raw/episodes.jsonl"))
     parser.add_argument("--distil-dir", type=Path, default=Path("distil_data"))
     args = parser.parse_args()
+
+    if not (1 <= args.max_steps <= 100):
+        raise ValueError(f"max_steps must be in [1, 100], got {args.max_steps}")
+    if not (0 <= args.train_episodes <= 10000) or not (0 <= args.test_episodes <= 10000):
+        raise ValueError("Episode counts must be in [0, 10000]")
+    cwd = Path.cwd().resolve()
+    raw_resolved = args.raw_path.resolve()
+    distil_resolved = args.distil_dir.resolve()
+    if not raw_resolved.is_relative_to(cwd) or not distil_resolved.is_relative_to(cwd):
+        raise ValueError("raw_path and distil_dir must stay within the current workspace directory")
+    args.raw_path = raw_resolved
+    args.distil_dir = distil_resolved
 
     think_val: Any = args.think
     if args.think.lower() == "false":

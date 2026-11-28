@@ -368,10 +368,7 @@ def call_gemini(
         raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment/.env")
     safe_model = validate_model_id(model)
     img_b64 = base64.b64encode(img_bytes).decode("ascii")
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
-        f"?key={urllib.parse.quote(api_key, safe='')}"
-    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [
@@ -393,7 +390,7 @@ def call_gemini(
     out = safe_http_post_json(
         url,
         payload,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         timeout=timeout,
     )
     dt = time.time() - t0

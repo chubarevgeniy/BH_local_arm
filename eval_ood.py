@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,13 @@ def _img_to_jpeg(img: np.ndarray, quality: int = 90) -> bytes:
     return buf.getvalue()
 
 
+def _safe_path_component(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", name).strip("._")
+    if not cleaned:
+        raise ValueError(f"Invalid path component: {name!r}")
+    return cleaned
+
+
 def run_ood_episode(
     task: OODTask,
     backend: str,
@@ -197,7 +205,12 @@ def run_ood_episode(
     narrator: Any | None = None,
 ) -> dict[str, Any]:
     env, init_state = setup_ood_env(task)
-    ep_dir = out_dir / f"{label}__{task.name}"
+    base_out = out_dir.resolve()
+    safe_label = _safe_path_component(label)
+    safe_task = _safe_path_component(task.name)
+    ep_dir = (base_out / f"{safe_label}__{safe_task}").resolve()
+    if not ep_dir.is_relative_to(base_out):
+        raise ValueError(f"Refusing path outside output directory: {ep_dir}")
     ep_dir.mkdir(parents=True, exist_ok=True)
     if narrator is not None:
         narrator.announce_start(task.name.replace("_", " "))

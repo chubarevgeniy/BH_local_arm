@@ -30,9 +30,19 @@ from chdb import session as chs
 DEFAULT_DB_PATH = Path("clickhouse_data")
 
 
+def _safe_workspace_path(path: Path) -> Path:
+    """Resolve path and ensure it stays within the project workspace directory."""
+    cwd = Path.cwd().resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(cwd):
+        raise ValueError(f"Refusing path outside workspace directory: {path}")
+    return resolved
+
+
 def get_session(db_path: Path = DEFAULT_DB_PATH) -> chs.Session:
-    db_path.mkdir(parents=True, exist_ok=True)
-    sess = chs.Session(str(db_path))
+    safe_db = _safe_workspace_path(db_path)
+    safe_db.mkdir(parents=True, exist_ok=True)
+    sess = chs.Session(str(safe_db))
     init_schema(sess)
     return sess
 
@@ -464,12 +474,13 @@ def log_episode_live(
     concurrently without blocking or failing an episode.
     """
     try:
-        db_path.mkdir(parents=True, exist_ok=True)
-        lock_path = db_path / ".ch.lock"
+        safe_db = _safe_workspace_path(db_path)
+        safe_db.mkdir(parents=True, exist_ok=True)
+        lock_path = safe_db / ".ch.lock"
         with lock_path.open("w") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
-                sess = get_session(db_path)
+                sess = get_session(safe_db)
                 model = str(episode.get("label") or episode.get("model") or episode.get("source") or "unknown")
                 model = re.sub(r"^(anthropic|openai|ollama|gemini):", "", model)
                 backend = str(episode.get("backend") or "local")
@@ -796,9 +807,10 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
 </body>
 </html>
 """
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(doc)
-    return out_path
+    safe_out = _safe_workspace_path(out_path)
+    safe_out.parent.mkdir(parents=True, exist_ok=True)
+    safe_out.write_text(doc)
+    return safe_out
 
 
 def main() -> None:

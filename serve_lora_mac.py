@@ -114,19 +114,27 @@ class LocalLoRAEngine:
         return self.processor.decode(new_tokens, skip_special_tokens=True).strip()
 
 
+MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap against memory exhaustion
+MAX_GENERATION_TOKENS = 2048
+MAX_MESSAGES_PER_REQ = 64
+
+
 def make_handler(engine: LocalLoRAEngine, served_name: str):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             print(f"[server] {fmt % args}", flush=True)
 
+        def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:
             if self.path.endswith("/models") or self.path == "/health":
-                body = json.dumps({"object": "list", "data": [{"id": served_name}]}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, {"object": "list", "data": [{"id": served_name}]})
                 return
             self.send_response(404)
             self.end_headers()
@@ -136,14 +144,32 @@ def make_handler(engine: LocalLoRAEngine, served_name: str):
                 self.send_response(404)
                 self.end_headers()
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header"})
+                return
+            if length <= 0 or length > MAX_BODY_BYTES:
+                self._send_json(413, {"error": f"Request body size {length} exceeds allowed limit ({MAX_BODY_BYTES} bytes)"})
+                return
+            raw_body = self.rfile.read(length)
+            try:
+                req = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"error": "Malformed JSON payload"})
+                return
+            messages = req.get("messages")
+            if not isinstance(messages, list) or not (1 <= len(messages) <= MAX_MESSAGES_PER_REQ):
+                self._send_json(400, {"error": "Invalid messages list"})
+                return
+            max_tokens = max(1, min(int(req.get("max_tokens", 512)), MAX_GENERATION_TOKENS))
+            temperature = max(0.0, min(float(req.get("temperature", 0.1)), 2.0))
             t0 = time.time()
             try:
                 text = engine.generate(
-                    messages=req["messages"],
-                    max_tokens=int(req.get("max_tokens", 512)),
-                    temperature=float(req.get("temperature", 0.1)),
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
                 )
                 resp = {
                     "id": f"chatcmpl-{int(time.time())}",
@@ -158,20 +184,10 @@ def make_handler(engine: LocalLoRAEngine, served_name: str):
                         }
                     ],
                 }
-                body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, resp)
                 print(f"[server] generated {len(text)} chars in {time.time() - t0:.1f}s", flush=True)
             except Exception as e:
-                err = json.dumps({"error": str(e)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                self.wfile.write(err)
+                self._send_json(500, {"error": str(e)})
 
     return Handler
 

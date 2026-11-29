@@ -194,11 +194,23 @@ class GradiumRobotNarrator:
         key = hashlib.sha1(f"{self.model_id}|{self.quant}|{self.voice}|{text}".encode("utf-8")).hexdigest()[:12]
         wav_path = self.cache_dir / f"phonon_{key}.wav"
         if not wav_path.exists():
-            tts = self._ensure_loaded()
-            if self.voice:
-                tts.save(str(wav_path), text, voice=self.voice)
-            else:
-                tts.save(str(wav_path), text)
+            try:
+                tts = self._ensure_loaded()
+                if self.voice:
+                    tts.save(str(wav_path), text, voice=self.voice)
+                else:
+                    tts.save(str(wav_path), text)
+            except ModuleNotFoundError:
+                # Cross-venv fallback: synthesize via root .venv which has Gradium ptts installed
+                root_py = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
+                if not root_py.exists():
+                    raise
+                subprocess.run(
+                    [str(root_py), str(Path(__file__).resolve()), "--say", text],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
         return wav_path
 
     def speak(self, text: str, force_blocking: bool | None = None) -> Path:

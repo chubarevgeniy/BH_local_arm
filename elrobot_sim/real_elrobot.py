@@ -371,13 +371,24 @@ class RealElRobotEnv:
         self._gripper_yaw_deg = 0.0
         self._overlay_text = "INIT"
 
-        # Background video capture thread (12 fps)
+        # Background video capture thread (12 fps) + synchronized live Gradium audio events
+        self._video_fps: int = 12
         self._video_frames: list[np.ndarray] = []
+        self._audio_events: list[tuple[float, Path, str]] = []
+        self._voice_banner: str = ""
+        self._voice_banner_until: float = 0.0
         self._video_stop = threading.Event()
         self._video_thread: threading.Thread | None = None
         if record_video:
             self._video_thread = threading.Thread(target=self._video_loop, daemon=True)
             self._video_thread.start()
+
+    def record_audio_event(self, wav_path: Path, spoken_text: str) -> None:
+        """Record a live Gradium TTS clip synced to the exact current video frame timestamp."""
+        t_vid = len(self._video_frames) / float(self._video_fps)
+        self._audio_events.append((t_vid, Path(wav_path), spoken_text))
+        self._voice_banner = spoken_text
+        self._voice_banner_until = time.monotonic() + 4.5
 
     def _video_loop(self) -> None:
         while not self._video_stop.is_set():
@@ -400,8 +411,61 @@ class RealElRobotEnv:
                     1,
                     cv2.LINE_AA,
                 )
+                if self._voice_banner and time.monotonic() < self._voice_banner_until:
+                    cv2.rectangle(canvas, (0, 444), (1280, 480), (12, 42, 62), -1)
+                    cv2.putText(
+                        canvas,
+                        f"VOICE (2B + Gradium 31M): {self._voice_banner[:105]}",
+                        (14, 468),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.60,
+                        (210, 245, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
                 self._video_frames.append(canvas)
-            self._video_stop.wait(1.0 / 12.0)
+            self._video_stop.wait(1.0 / float(self._video_fps))
+
+    def _mix_audio_events(self, total_video_s: float) -> Path | None:
+        if not self._audio_events:
+            return None
+        from scipy.io import wavfile
+
+        sr_out = 24000
+        loaded: list[tuple[float, np.ndarray, int]] = []
+        for t_s, wp, _txt in self._audio_events:
+            if not wp.exists():
+                continue
+            sr, samples = wavfile.read(wp)
+            sr_out = int(sr)
+            if samples.ndim > 1:
+                samples = samples.mean(axis=1)
+            if samples.dtype == np.int16:
+                f = samples.astype(np.float32) / 32768.0
+            elif samples.dtype == np.int32:
+                f = samples.astype(np.float32) / 2147483648.0
+            else:
+                f = samples.astype(np.float32)
+            loaded.append((t_s, f, sr_out))
+        if not loaded:
+            return None
+        total_samples = int(math.ceil((total_video_s + 3.0) * sr_out))
+        mix = np.zeros(total_samples, dtype=np.float32)
+        cursor = 0.0
+        for desired_t, audio, sr in loaded:
+            start_s = max(desired_t, cursor)
+            i0 = int(start_s * sr)
+            i1 = min(total_samples, i0 + len(audio))
+            if i0 < total_samples:
+                mix[i0:i1] += audio[: i1 - i0]
+                cursor = start_s + len(audio) / float(sr) + 0.15
+        peak = float(np.max(np.abs(mix))) if len(mix) else 0.0
+        if peak > 0.92:
+            mix = mix * (0.92 / peak)
+        pcm = np.clip(mix * 32767.0, -32768, 32767).astype(np.int16)
+        wav_out = Path("/tmp") / f"real_elrobot_voice_{int(time.time())}.wav"
+        wavfile.write(wav_out, sr_out, pcm)
+        return wav_out
 
     def save_video(self, out_path: Path, fps: int = 12) -> Path | None:
         self._video_stop.set()
@@ -411,11 +475,14 @@ class RealElRobotEnv:
             return None
         out_path.parent.mkdir(parents=True, exist_ok=True)
         h, w = self._video_frames[0].shape[:2]
+        total_video_s = len(self._video_frames) / float(fps)
+        mixed_wav = self._mix_audio_events(total_video_s)
+        silent_path = out_path.with_name(out_path.stem + "_silent.mp4") if mixed_wav else out_path
         cmd = [
             "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
             "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps),
             "-i", "-", "-an", "-vcodec", "libx264", "-pix_fmt", "yuv420p",
-            "-crf", "22", "-movflags", "+faststart", str(out_path),
+            "-crf", "22", "-movflags", "+faststart", str(silent_path),
         ]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -430,16 +497,26 @@ class RealElRobotEnv:
             if rc != 0:
                 err_txt = (proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else "")[-300:]
                 raise RuntimeError(f"ffmpeg rc={rc}: {err_txt}")
-            return out_path
         except Exception as exc:
             print(f"[save_video] ffmpeg failed ({exc}); falling back to OpenCV VideoWriter...", flush=True)
-            vw = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (w, h))
+            vw = cv2.VideoWriter(str(silent_path), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (w, h))
             for frame in self._video_frames:
                 if frame.shape[:2] != (h, w):
                     frame = cv2.resize(frame, (w, h))
                 vw.write(frame)
             vw.release()
-            return out_path
+
+        if mixed_wav is not None and mixed_wav.exists():
+            mux_cmd = [
+                "ffmpeg", "-y", "-i", str(silent_path), "-i", str(mixed_wav),
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                "-movflags", "+faststart", str(out_path),
+            ]
+            subprocess.run(mux_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            silent_path.unlink(missing_ok=True)
+            mixed_wav.unlink(missing_ok=True)
+            print(f"[save_video] Muxed {len(self._audio_events)} live Gradium Phonon 31M voice clips into MP4!", flush=True)
+        return out_path
 
     def close(self) -> None:
         self._video_stop.set()
@@ -976,13 +1053,15 @@ def run_openai_episode(
         print(f"  step {step:02d} ({lat:.2f}s) [{tool}]({args}) | note={cur_note[:100]}", flush=True)
 
         if narrator is not None:
-            spoken = narrator.on_step_llm(
+            spoken = narrator.rephrase_thought_local(
                 step=step,
                 new_note=cur_note,
                 prev_note=prev_mem_note,
                 narrator_model=narrator_model,
             )
             if spoken:
+                wav_path = narrator.speak(spoken)
+                env.record_audio_event(wav_path, spoken)
                 print(f"      [VOICE {narrator_model}->Gradium] {spoken}", flush=True)
         prev_mem_note = cur_note
 

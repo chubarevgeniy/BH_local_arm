@@ -102,6 +102,7 @@ class LocalLoRAEngine:
         gen_kwargs: dict[str, Any] = {
             "max_new_tokens": max_tokens,
             "do_sample": temperature > 0.01,
+            "repetition_penalty": 1.08,
         }
         if temperature > 0.01:
             gen_kwargs["temperature"] = temperature
@@ -115,7 +116,7 @@ class LocalLoRAEngine:
 
 
 MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap against memory exhaustion
-MAX_GENERATION_TOKENS = 2048
+MAX_GENERATION_TOKENS = 512        # Max valid tool JSON in train/test is 294 tokens; cap stops runaway loops
 MAX_MESSAGES_PER_REQ = 64
 
 

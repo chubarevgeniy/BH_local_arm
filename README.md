@@ -1,4 +1,4 @@
-# RoboHack — Offline Distilled Tool-Calling VLA Agent (Sim-to-Real)
+# OfflineArm — 100% Offline Distilled Tool-Calling VLA Agent (Sim-to-Real)
 
 An end-to-end robotics distillation, calibration, and observability platform built at **BIG BERLIN HACK 2026** (*Going Offline* track by **Distil Labs**). We distill frontier visual tool-calling policies into compact **100% offline 4B local models (`2.8–4.8 GB` on Apple Silicon)** that control a calibrated **7+1 DOF NormaCore ElRobot** arm (and a **7-DOF Franka Panda** arm) using strictly real-world transferable sensors — **zero simulator state cheating**.
 

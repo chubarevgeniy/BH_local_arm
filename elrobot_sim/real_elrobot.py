@@ -71,9 +71,66 @@ GRIPPER_CLOSE_RAD = 2.05
 # Natural upright posture for 7-DOF null-space regularization (sub-mm across z=0.014..0.18m)
 Q_NOM = np.array([0.0, 0.15, -0.15, 0.10, 0.0, 1.35, 0.0], dtype=np.float64)
 
-# Safe Gemini API allowlist (Aikido SSRF protection)
+# Safe API allowlists (Aikido SSRF protection)
 ALLOWED_API_HOSTS = frozenset({"generativelanguage.googleapis.com"})
+ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+# Exact ElRobot v4 prompt matching Distil Labs fine-tuned Qwen3.5-4B v4 (MLX 8-bit / 4-bit / FP16)
+DISTIL_ELROBOT_SYSTEM_PROMPT = """You are a robotic manipulation agent controlling a 7+1 DOF NormaCore ElRobot arm in MuJoCo via tools.
+You receive ONE camera image per step (640x480) plus exact forward kinematics (FK), your previous memory JSON, and recent tool history.
+
+COORDINATE CONVENTIONS (IMPORTANT):
+- World coordinates are in meters relative to robot base (0, 0, 0): x in [0.13, 0.34], y in [-0.17, 0.17], z in [0.012, 0.22].
+- Cubes are 3.0 cm wide (table cube center z = 0.015 m; 2nd-level stacked cube center z = 0.045 m; 3rd-level cube center z = 0.075 m).
+- Target pads lie flat on the table at z = 0.00 m (5.6 cm square).
+- To grasp a cube reliably (NOTE: cubes may be rotated randomly on the table!):
+  1) Ensure gripper is open: set_gripper(state="open").
+  2) Move above the cube: move_to(x, y, z=0.11) and inspect its orientation in the wrist camera!
+  3) If the cube's sides are angled/rotated relative to the parallel jaws (jaws open left-right in the wrist view), call `rotate_gripper(yaw_deg)` (`yaw_deg` in [-90, +90], CCW viewed from above) to align the jaws flat against two parallel faces of the cube (NOT across diagonal corners!). The chosen `yaw_deg` persists across subsequent `move_to()` calls.
+  4) Descend to cube height: move_to(x, y, z=0.017) for a table cube, OR z=0.047 for a 2nd-level stacked cube!
+  5) Close gripper: set_gripper(state="close").
+  6) Lift clear: move_to(x, y, z=0.14).
+  7) Optionally call `rotate_gripper(yaw_deg=0)` (or match the base cube's yaw) before placing/stacking cleanly!
+- To place a cube on a target pad or table spot:
+  1) Move above target: move_to(tx, ty, z=0.14).
+  2) Lower gently: move_to(tx, ty, z=0.024).
+  3) Release: set_gripper(state="open").
+  4) Lift clear: move_to(tx, ty, z=0.15).
+- To STACK a cube stably on top of another cube (level 2):
+  1) Move above base cube: move_to(bx, by, z=0.14).
+  2) Lower directly over base cube: move_to(bx, by, z=0.052).
+  3) Release: set_gripper(state="open").
+  4) Lift straight up: move_to(bx, by, z=0.17).
+- To STACK a 3rd cube on top of a 2-cube tower (level 3):
+  1) Move above tower: move_to(bx, by, z=0.17).
+  2) Lower directly over tower: move_to(bx, by, z=0.082).
+  3) Release: set_gripper(state="open").
+  4) Lift straight up: move_to(bx, by, z=0.20).
+- Camera axes:
+  * In FRONT camera (Logitech C270, height 30 cm, 50 cm from base, 45 deg down): left is -y, right is +y, up/far is -x (toward robot base), down/close is +x.
+  * In WRIST camera (Innomaker U20CAM-1080P between the parallel jaws): top is +x, bottom is -x, left is +y, right is -y.
+  * ALWAYS call `project_image_point(u, v, plane_z)` with normalized pixel coordinates u in [0,1] (0=left, 1=right) and v in [0,1] (0=top, 1=bottom) on the CURRENT image to get exact world (x, y) via forward kinematics!
+
+AVAILABLE TOOLS:
+1. look_at_scene() -> {}
+2. look_overhead(x, y, z) -> {"x": float, "y": float, "z": float}
+3. look_wrist() -> {}
+4. get_fk_state() -> {}
+5. project_image_point(u, v, plane_z) -> {"u": float, "v": float, "plane_z": float}
+6. move_to(x, y, z) -> {"x": float, "y": float, "z": float}
+7. rotate_gripper(yaw_deg) -> {"yaw_deg": float}  # vertical-axis wrist yaw in [-90, +90] deg (CCW from above)
+8. set_gripper(state) -> {"state": "open" | "close"}
+9. done(reason) -> {"reason": str}
+
+RESPONSE FORMAT:
+Output ONLY a single valid JSON object (no markdown fences, no extra text):
+{
+  "thought": "brief reasoning about what you see and next subgoal",
+  "memory": {"note": "concise state and known world coords (<= 30 words)"},
+  "tool": "one of the 9 tool names above",
+  "args": {}
+}"""
 
 SYSTEM_PROMPT = """You are an expert vision-based robotic manipulation agent controlling a REAL physical 7-DOF NormaCore ElRobot arm with a parallel-jaw gripper and two calibrated 640x480 cameras:
 1. A fixed top/front table camera (`look_at_scene`).
@@ -553,6 +610,12 @@ class RealElRobotEnv:
             raise RuntimeError("Failed to PNG-encode camera frame")
         return bytes(buf)
 
+    def _bgr_to_jpg_bytes(self, img_bgr: np.ndarray, quality: int = 85) -> bytes:
+        ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            raise RuntimeError("Failed to JPEG-encode camera frame")
+        return bytes(buf)
+
     def look_at_scene(self) -> tuple[dict[str, Any], bytes]:
         self._overlay_text = "look_at_scene()"
         time.sleep(0.15)
@@ -785,15 +848,198 @@ def run_gemini_episode(
     return {"task": task, "model": model, "steps": len(steps_log), "done_summary": done_summary, "log": steps_log}
 
 
+def _safe_local_openai_post(base_url: str, payload: dict[str, Any], timeout_s: float = 120.0) -> dict[str, Any]:
+    parsed = urllib.parse.urlparse(base_url.rstrip("/") + "/chat/completions")
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in ALLOWED_LOCAL_HOSTS:
+        raise ValueError(f"Blocked non-local OpenAI base_url host: {parsed.hostname!r}")
+    req = urllib.request.Request(
+        parsed.geturl(),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def run_openai_episode(
+    env: RealElRobotEnv,
+    task: str,
+    base_url: str = "http://127.0.0.1:8011/v1",
+    model: str = "model",
+    max_steps: int = 28,
+    use_voice: bool = False,
+    narrator_model: str = "qwen3.5:2b",
+) -> dict[str, Any]:
+    """Run a local distilled MLX / LoRA model (1-to-1 protocol match with ElRobot v4 MuJoCo sim)."""
+    narrator = None
+    if use_voice:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from voice_gradium import GradiumRobotNarrator
+
+        narrator = GradiumRobotNarrator(play_audio=True, blocking=False)
+        narrator.reset_episode()
+
+    obs_res, _ = env.look_at_scene()
+    cur_jpg = env._bgr_to_jpg_bytes(env._last_image_bgr)
+    meta: dict[str, Any] = {"camera": "front", "width": obs_res["width"], "height": obs_res["height"]}
+    memory: dict[str, Any] = {"note": "starting task"}
+    prev_mem_note = ""
+    recent: list[dict[str, Any]] = []
+    steps_log: list[dict[str, Any]] = []
+    done_summary: str | None = None
+
+    for step in range(1, max_steps + 1):
+        fk = env.get_fk_state()
+        grip_deg = float(fk["joint_deg"][7]) if len(fk.get("joint_deg", [])) >= 8 else 0.0
+        closed_ratio = round(float(np.clip((grip_deg - 10.0) / 110.0, 0.0, 1.0)), 3)
+        user_payload = {
+            "step": step,
+            "max_steps": max_steps,
+            "task": task,
+            "robot_fk": {
+                "ee_pos_xyz": fk["tcp_xyz"],
+                "gripper_yaw_deg": fk["gripper_yaw_deg"],
+                "gripper_closed_ratio": closed_ratio,
+                "workspace_bounds": {
+                    "x": [round(float(SAFE_BOUNDS_LO[0]), 3), round(float(SAFE_BOUNDS_HI[0]), 3)],
+                    "y": [round(float(SAFE_BOUNDS_LO[1]), 3), round(float(SAFE_BOUNDS_HI[1]), 3)],
+                    "z": [round(float(SAFE_BOUNDS_LO[2]), 3), round(float(SAFE_BOUNDS_HI[2]), 3)],
+                },
+            },
+            "last_view": meta,
+            "memory": memory,
+            "recent_steps": recent[-6:],
+        }
+        b64_jpg = base64.b64encode(cur_jpg).decode("ascii")
+        req_payload = {
+            "model": model,
+            "temperature": 0.1,
+            "max_tokens": 512,
+            "messages": [
+                {"role": "system", "content": DISTIL_ELROBOT_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_jpg}"}},
+                        {"type": "text", "text": json.dumps(user_payload, ensure_ascii=False)},
+                    ],
+                },
+            ],
+        }
+        t0 = time.monotonic()
+        resp = _safe_local_openai_post(base_url, req_payload)
+        lat = time.monotonic() - t0
+        raw_text = str(resp["choices"][0]["message"]["content"]).strip()
+        action = _extract_json(raw_text)
+        tool = str(action.get("tool", "")).strip()
+        args = action.get("args") if isinstance(action.get("args"), dict) else {}
+        thought = str(action.get("thought") or "")
+        if isinstance(action.get("memory"), dict):
+            memory = action["memory"]
+        cur_note = str(memory.get("note") or thought)
+
+        print(f"  step {step:02d} ({lat:.2f}s) [{tool}]({args}) | note={cur_note[:100]}", flush=True)
+
+        if narrator is not None:
+            spoken = narrator.on_step_llm(
+                step=step,
+                new_note=cur_note,
+                prev_note=prev_mem_note,
+                narrator_model=narrator_model,
+            )
+            if spoken:
+                print(f"      [VOICE {narrator_model}->Gradium] {spoken}", flush=True)
+        prev_mem_note = cur_note
+
+        if tool == "done":
+            done_summary = str(args.get("reason") or args.get("summary") or "done")
+            res: dict[str, Any] = {"done": True, "reason": done_summary}
+            steps_log.append({"step": step, "tool": tool, "args": args, "memory": dict(memory), "result": res, "lat_s": round(lat, 2)})
+            break
+
+        try:
+            if tool == "look_at_scene":
+                r_cam, _ = env.look_at_scene()
+                cur_jpg = env._bgr_to_jpg_bytes(env._last_image_bgr)
+                meta = {"camera": "front", "width": r_cam["width"], "height": r_cam["height"]}
+                res = {"view": "front_scene"}
+            elif tool == "look_wrist":
+                r_cam, _ = env.look_wrist()
+                cur_jpg = env._bgr_to_jpg_bytes(env._last_image_bgr)
+                meta = {"camera": "handcam_rgb", "width": r_cam["width"], "height": r_cam["height"]}
+                res = {"view": "wrist_cam"}
+            elif tool == "look_overhead":
+                r_cam, _ = env.look_overhead(
+                    float(args.get("x", 0.20)), float(args.get("y", 0.0)), float(args.get("z", 0.16))
+                )
+                cur_jpg = env._bgr_to_jpg_bytes(env._last_image_bgr)
+                meta = {"camera": "handcam_rgb", "width": r_cam["width"], "height": r_cam["height"]}
+                res = {"reached_xyz": r_cam["tcp_xyz"], "view": "overhead_wrist"}
+            elif tool == "get_fk_state":
+                res = env.get_fk_state()
+            elif tool == "project_image_point":
+                res = env.project_image_point(
+                    float(args["u"]), float(args["v"]), float(args.get("plane_z", 0.015))
+                )
+                res["camera"] = "front" if res.get("camera") == "top" else "handcam_rgb"
+            elif tool == "move_to":
+                fk_m = env.move_to(float(args["x"]), float(args["y"]), float(args["z"]))
+                r_cam, _ = env.look_wrist()
+                cur_jpg = env._bgr_to_jpg_bytes(env._last_image_bgr)
+                meta = {"camera": "handcam_rgb", "width": r_cam["width"], "height": r_cam["height"]}
+                if "error" in fk_m:
+                    res = fk_m
+                else:
+                    res = {"reached_xyz": fk_m["tcp_xyz"], "error_m": round(float(fk_m["ik_err_mm"]) / 1000.0, 4)}
+            elif tool == "rotate_gripper":
+                r_rot, _ = env.rotate_gripper(float(args.get("yaw_deg", 0.0)))
+                cur_jpg = env._bgr_to_jpg_bytes(env._last_image_bgr)
+                meta = {"camera": "handcam_rgb", "width": r_rot["width"], "height": r_rot["height"]}
+                res = {
+                    "requested_yaw_deg": r_rot.get("requested_yaw_deg"),
+                    "actual_yaw_deg": r_rot.get("actual_yaw_deg"),
+                }
+                if "error" in r_rot:
+                    res["error"] = r_rot["error"]
+            elif tool == "set_gripper":
+                r_g = env.set_gripper(str(args.get("state", "open")))
+                r_cam, _ = env.look_wrist()
+                cur_jpg = env._bgr_to_jpg_bytes(env._last_image_bgr)
+                meta = {"camera": "handcam_rgb", "width": r_cam["width"], "height": r_cam["height"]}
+                g_deg = float(r_g.get("gripper_angle_deg", 0.0))
+                res = {
+                    "gripper_state": r_g.get("gripper_state"),
+                    "gripper_closed_ratio": round(float(np.clip((g_deg - 10.0) / 110.0, 0.0, 1.0)), 3),
+                }
+            else:
+                res = {"error": f"Unknown tool: {tool}"}
+        except Exception as exc:
+            res = {"error": f"Tool execution failed: {exc}"}
+
+        print(f"      -> {res}", flush=True)
+        steps_log.append({"step": step, "tool": tool, "args": args, "memory": dict(memory), "result": res, "lat_s": round(lat, 2)})
+        recent.append({"step": step, "tool": tool, "args": args, "result": res})
+
+    if narrator is not None:
+        narrator.wait()
+    return {"task": task, "model": model, "base_url": base_url, "steps": len(steps_log), "done_summary": done_summary, "log": steps_log}
+
+
 def main() -> None:
     _load_dotenv(REPO_ROOT / ".env")
-    ap = argparse.ArgumentParser(description="Run Gemini visual tool-calling agent on REAL NormaCore ElRobot")
+    ap = argparse.ArgumentParser(description="Run visual tool-calling agent (local MLX or Gemini) on REAL NormaCore ElRobot")
     ap.add_argument(
         "--task",
-        default="Pick up the middle beige/yellow cube from the table and lift it straight up to z=0.12 m, then verify visually with look_at_scene() that the cube is held in the air.",
+        default="Pick up the BLUE cube and place it onto the YELLOW target pad, then pick up the ORANGE cube and stack it on top of the BLUE cube. Open the gripper, lift clear (z >= 0.14), and call done.",
     )
-    ap.add_argument("--model", default="gemini-4-hydrogen")
-    ap.add_argument("--max-steps", type=int, default=16)
+    ap.add_argument("--backend", choices=["openai", "gemini"], default="openai")
+    ap.add_argument("--base-url", default="http://127.0.0.1:8011/v1", help="Local MLX/LoRA OpenAI-compatible server URL")
+    ap.add_argument("--model", default="model")
+    ap.add_argument("--max-steps", type=int, default=28)
+    ap.add_argument("--voice", action="store_true", help="Enable offline local LLM -> Gradium Phonon 31M voice narration")
+    ap.add_argument("--narrator-model", default="qwen3.5:2b", help="Local Ollama model for live thought narration")
     ap.add_argument("--dry-run", action="store_true", help="Do not send motion commands to motors")
     ap.add_argument("--home-only", action="store_true", help="Only smoothly raise arm to HOME pose and exit")
     ap.add_argument("--keep-torque", action="store_true", help="Keep servo torque enabled after completion")
@@ -809,11 +1055,15 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _on_sigint)
 
-    out_video = Path(args.video_out) if args.video_out else (
-        REPO_ROOT / "elrobot_sim" / "renders" / "videos" / f"real_elrobot_{int(time.time())}.mp4"
-    )
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    if args.video_out:
+        p = Path(args.video_out)
+        # Always append timestamp so consecutive runs never overwrite previous recordings
+        out_video = p.with_name(f"{p.stem}_{ts}{p.suffix or '.mp4'}")
+    else:
+        out_video = REPO_ROOT / "elrobot_sim" / "renders" / "videos" / f"real_elrobot_{args.backend}_{ts}.mp4"
     try:
-        print(f"Connected to ElRobot bus {env.bus_serial} | dry_run={args.dry_run}")
+        print(f"Connected to ElRobot bus {env.bus_serial} | backend={args.backend} | dry_run={args.dry_run}")
         print(f"Initial FK: {env.get_fk_state()}")
         if not args.dry_run:
             env.enable_torque(True)
@@ -824,7 +1074,19 @@ def main() -> None:
         if args.home_only:
             return
 
-        result = run_gemini_episode(env, task=args.task, model=args.model, max_steps=args.max_steps)
+        if args.backend == "openai":
+            result = run_openai_episode(
+                env,
+                task=args.task,
+                base_url=args.base_url,
+                model=args.model,
+                max_steps=args.max_steps,
+                use_voice=args.voice,
+                narrator_model=args.narrator_model,
+            )
+        else:
+            gem_model = "gemini-4-hydrogen" if args.model == "model" else args.model
+            result = run_gemini_episode(env, task=args.task, model=gem_model, max_steps=args.max_steps)
         print(f"\n=== EPISODE DONE: steps={result['steps']} summary={result['done_summary']} ===")
     finally:
         if not args.home_only:

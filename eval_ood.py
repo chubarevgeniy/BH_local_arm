@@ -400,13 +400,19 @@ def main() -> None:
     parser.add_argument("--voice", action="store_true", help="Enable offline Gradium Phonon 31M voice narration")
     args = parser.parse_args()
 
+    cwd = Path.cwd().resolve()
+    resolved_out = args.out.resolve()
+    if not resolved_out.is_relative_to(cwd):
+        raise ValueError(f"Refusing output directory outside workspace: {args.out}")
+    args.out = resolved_out
     args.out.mkdir(parents=True, exist_ok=True)
     if args.preview_only:
         for tname in args.tasks:
             t = OOD_TASKS[tname]
             env, st = setup_ood_env(t)
             _, img = env.look_at_scene()
-            p = env.save_image(img, args.out / f"preview_{tname}.png")
+            safe_t = _safe_path_component(tname)
+            p = env.save_image(img, args.out / f"preview_{safe_t}.png")
             print(
                 f"{tname:20s}: red={np.round(st['red_init'],3).tolist()} "
                 f"blue={np.round(st['blue_init'],3).tolist()} "

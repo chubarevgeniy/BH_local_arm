@@ -340,8 +340,8 @@ def ingest_all(db_path: Path = DEFAULT_DB_PATH, reset: bool = True) -> dict[str,
 
     # 1. Ingest all eval_results*/**/result.json
     for p_str in sorted(glob.glob("eval_results*/**/result.json", recursive=True)):
-        p = Path(p_str)
         try:
+            p = _safe_workspace_path(Path(p_str))
             res = json.loads(p.read_text())
         except Exception:
             continue
@@ -459,8 +459,8 @@ def ingest_all(db_path: Path = DEFAULT_DB_PATH, reset: bool = True) -> dict[str,
 
     # 3. Ingest NormaCore ElRobot v4 rotated-cube benchmark results (`elrobot_sim/eval_results_v4/**/result.json`)
     for p_str in sorted(glob.glob("elrobot_sim/eval_results_v4/**/result.json", recursive=True)):
-        p = Path(p_str)
         try:
+            p = _safe_workspace_path(Path(p_str))
             res = json.loads(p.read_text())
         except Exception:
             continue
@@ -1154,7 +1154,8 @@ def main() -> None:
     elif args.cmd == "report":
         print_report()
     elif args.cmd == "dashboard":
-        out = generate_dashboard_html(args.out)
+        safe_out = _safe_workspace_path(args.out)
+        out = generate_dashboard_html(safe_out)
         print(f"Wrote offline ClickHouse dashboard -> {out}")
     elif args.cmd == "query":
         sess = get_session()

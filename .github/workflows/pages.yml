@@ -9,10 +9,11 @@ permissions: {}
 
 concurrency:
   group: "pages"
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   deploy:
+    timeout-minutes: 10
     permissions:
       contents: read
       pages: write
@@ -28,12 +29,14 @@ jobs:
           persist-credentials: false
 
       - name: Assemble static site from media/
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p _site
-          cp media/clickhouse_dashboard.html _site/index.html
-          cp media/*.mp4 _site/
-          cp media/*.png _site/
-          cp media/*.jpg _site/
+          cp -- media/clickhouse_dashboard.html _site/index.html
+          cp -- media/*.mp4 _site/
+          cp -- media/*.png _site/
+          cp -- media/*.jpg _site/
           ls -lh _site/
 
       - name: Setup Pages

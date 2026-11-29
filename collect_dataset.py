@@ -443,6 +443,12 @@ def main() -> None:
         raise ValueError(f"max_steps must be in [1, 100], got {args.max_steps}")
     if not (0 <= args.train_episodes <= 10000) or not (0 <= args.test_episodes <= 10000):
         raise ValueError("Episode counts must be in [0, 10000]")
+    if not (64 <= args.num_predict <= 8192):
+        raise ValueError(f"num_predict must be in [64, 8192], got {args.num_predict}")
+    if not (0 <= args.start_train_seed <= 10_000_000) or not (0 <= args.start_test_seed <= 10_000_000):
+        raise ValueError("Start seeds must be in [0, 10000000]")
+    args.model = validate_model_id(args.model)
+    args.student = validate_model_id(args.student)
     cwd = Path.cwd().resolve()
     raw_resolved = args.raw_path.resolve()
     distil_resolved = args.distil_dir.resolve()

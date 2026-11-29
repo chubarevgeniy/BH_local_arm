@@ -118,10 +118,14 @@ class LocalLoRAEngine:
 MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap against memory exhaustion
 MAX_GENERATION_TOKENS = 512        # Max valid tool JSON in train/test is 294 tokens; cap stops runaway loops
 MAX_MESSAGES_PER_REQ = 64
+MAX_IMAGES_PER_REQ = 4
+Image.MAX_IMAGE_PIXELS = 4_000_000  # Cap decoded image pixels against decompression bombs
 
 
 def make_handler(engine: LocalLoRAEngine, served_name: str):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30.0
+
         def log_message(self, fmt: str, *args: Any) -> None:
             print(f"[server] {fmt % args}", flush=True)
 
@@ -163,8 +167,12 @@ def make_handler(engine: LocalLoRAEngine, served_name: str):
             if not isinstance(messages, list) or not (1 <= len(messages) <= MAX_MESSAGES_PER_REQ):
                 self._send_json(400, {"error": "Invalid messages list"})
                 return
-            max_tokens = max(1, min(int(req.get("max_tokens", 512)), MAX_GENERATION_TOKENS))
-            temperature = max(0.0, min(float(req.get("temperature", 0.1)), 2.0))
+            try:
+                max_tokens = max(1, min(int(req.get("max_tokens", 512)), MAX_GENERATION_TOKENS))
+                temperature = max(0.0, min(float(req.get("temperature", 0.1)), 2.0))
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "Invalid max_tokens or temperature"})
+                return
             t0 = time.time()
             try:
                 text = engine.generate(

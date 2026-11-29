@@ -35,6 +35,7 @@ import os
 import random
 import threading
 import time
+import urllib.parse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -144,6 +145,9 @@ def call_model_with_usage(
         url = (base_url or os.environ.get("OPENAI_BASE_URL") or "http://127.0.0.1:8081/v1").rstrip("/")
         if not url.endswith("/chat/completions"):
             url = f"{url}/chat/completions"
+        parsed_u = urllib.parse.urlparse(url)
+        if parsed_u.username or parsed_u.password or parsed_u.query:
+            raise ValueError("Refusing URL containing embedded credentials or query parameters")
         key = os.environ.get("OPENAI_API_KEY") or "EMPTY"
         payload = {
             "model": model,

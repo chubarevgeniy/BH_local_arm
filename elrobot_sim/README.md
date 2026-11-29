@@ -39,7 +39,7 @@ go build -o /path/to/robohack/elrobot_sim/station/station ./software/station/bin
 ```bash
 cd elrobot_sim
 cp station.yaml.example station.yaml
-./station/station --config station.yaml --data-dir station_data
+./station/station --config station.yaml
 ```
 
 Station exposes:

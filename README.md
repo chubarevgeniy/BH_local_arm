@@ -155,7 +155,7 @@ Full step-by-step instructions live in [`elrobot_sim/README.md`](./elrobot_sim/R
 # 1. Start NormaCore Station (ST3215 servos + USB UVC cameras -> ws://localhost:8889/api)
 cd elrobot_sim
 cp station.yaml.example station.yaml   # edit serial port / camera IDs for your machine
-./station/station --config station.yaml --data-dir station_data
+./station/station --config station.yaml
 
 # 2. Calibrate camera intrinsics & hand-eye extrinsics (printable boards in camera_calibration/boards/)
 cd camera_calibration && uv sync

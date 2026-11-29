@@ -142,8 +142,42 @@ class ElRobotToolEnv:
         self._last_camera: str = "front"
         self._active_blocks: list[str] = []
         self._active_pads: list[str] = []
+        self._video_frames: list[np.ndarray] = []
+        self._record_video: bool = False
+        self._video_stride: int = 12
+        self._sim_substep: int = 0
 
         self.reset(seed=seed)
+
+    def start_video_recording(self, stride: int = 12) -> None:
+        self._video_frames.clear()
+        self._record_video = True
+        self._video_stride = max(1, int(stride))
+        self._sim_substep = 0
+        self._capture_video_frame()
+
+    def stop_video_recording(self) -> list[np.ndarray]:
+        self._capture_video_frame()
+        self._record_video = False
+        return list(self._video_frames)
+
+    def _capture_video_frame(self) -> None:
+        if not self._record_video:
+            return
+        front_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "front")
+        wrist_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "handcam_rgb")
+        self._renderer.update_scene(self.data, camera=front_id)
+        f_img = self._renderer.render().copy()
+        self._renderer.update_scene(self.data, camera=wrist_id)
+        w_img = self._renderer.render().copy()
+        self._video_frames.append(np.concatenate([f_img, w_img], axis=1))
+
+    def _step_physics(self) -> None:
+        mujoco.mj_step(self.model, self.data)
+        if self._record_video:
+            self._sim_substep += 1
+            if self._sim_substep % self._video_stride == 0:
+                self._capture_video_frame()
 
     def _configure_cameras(
         self,
@@ -539,12 +573,12 @@ class ElRobotToolEnv:
             for s in range(1, substeps_per_wp + 1):
                 beta = s / substeps_per_wp
                 self.data.ctrl[self._arm_act_ids] = (1.0 - beta) * q_curr + beta * q_next
-                mujoco.mj_step(self.model, self.data)
+                self._step_physics()
             q_curr = q_next
 
         self.data.ctrl[self._arm_act_ids] = q_curr
         for _ in range(settle_steps):
-            mujoco.mj_step(self.model, self.data)
+            self._step_physics()
         mujoco.mj_forward(self.model, self.data)
 
         final_tcp = self.data.sensor("pinch_pos").data.copy()
@@ -587,12 +621,12 @@ class ElRobotToolEnv:
             self.data.ctrl[self._jaw_l_act_id] = l0 + (l1 - l0) * a
             self.data.ctrl[self._jaw_r_act_id] = r0 + (r1 - r0) * a
             self.data.ctrl[self._gear_act_id] = g0 + (g1 - g0) * a
-            mujoco.mj_step(self.model, self.data)
+            self._step_physics()
         self.data.ctrl[self._jaw_l_act_id] = l1
         self.data.ctrl[self._jaw_r_act_id] = r1
         self.data.ctrl[self._gear_act_id] = g1
         for _ in range(settle_steps):
-            mujoco.mj_step(self.model, self.data)
+            self._step_physics()
         mujoco.mj_forward(self.model, self.data)
 
         jaw_r = float(self.data.qpos[self._jaw_r_qpos_adr])

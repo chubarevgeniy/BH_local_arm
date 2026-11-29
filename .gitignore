@@ -24,7 +24,6 @@ clickhouse_data/
 voice_cache/
 elrobot_sim/station/
 elrobot_sim/station_data/
-elrobot_sim/camera_calibration/previews/
 *.tar
 *.zip
 *.safetensors

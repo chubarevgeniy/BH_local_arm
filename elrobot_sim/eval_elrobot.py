@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -211,7 +212,7 @@ EL_TASKS: list[ElTaskSpec] = [
 ]
 
 
-def setup_elrobot_task(task: ElTaskSpec) -> tuple[ElRobotToolEnv, dict[str, Any]]:
+def setup_elrobot_task(task: ElTaskSpec, use_real_calibration: bool = True) -> tuple[ElRobotToolEnv, dict[str, Any]]:
     env = ElRobotToolEnv(
         scene=task.scene,  # type: ignore[arg-type]
         width=640,
@@ -222,6 +223,7 @@ def setup_elrobot_task(task: ElTaskSpec) -> tuple[ElRobotToolEnv, dict[str, Any]
         front_cam_pitch_deg=45.0,
         front_cam_fovy_deg=38.0,
         wrist_cam_fovy_deg=76.0,
+        use_real_calibration=use_real_calibration,
     )
 
     if task.name == "unblock_and_pick":
@@ -362,6 +364,36 @@ def _img_to_jpeg_bytes(img: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
+def _write_mp4(frames: list[np.ndarray], out_path: Path, fps: int = 24) -> Path | None:
+    if not frames:
+        return None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames[0].shape[:2]
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
+        "-i", "-",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "22", "-movflags", "+faststart",
+        str(out_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    if proc.stdin is None:
+        raise RuntimeError("Failed to open ffmpeg stdin pipe")
+    try:
+        # Hold initial frame 0.5s and final frame 1.0s for clean viewing
+        for _ in range(fps // 2):
+            proc.stdin.write(frames[0].tobytes())
+        for fr in frames:
+            proc.stdin.write(fr.tobytes())
+        for _ in range(fps):
+            proc.stdin.write(frames[-1].tobytes())
+    finally:
+        proc.stdin.close()
+        proc.wait()
+    return out_path if proc.returncode == 0 else None
+
+
 def run_vlm_task(
     task: ElTaskSpec,
     backend: str,
@@ -369,9 +401,13 @@ def run_vlm_task(
     label: str,
     out_dir: Path,
     base_url: str | None = None,
+    use_real_calibration: bool = True,
+    record_video: bool = False,
 ) -> tuple[dict[str, Any], np.ndarray]:
     collect_multi.UNIFIED_SYSTEM_PROMPT = ELROBOT_SYSTEM_PROMPT
-    env, init_state = setup_elrobot_task(task)
+    env, init_state = setup_elrobot_task(task, use_real_calibration=use_real_calibration)
+    if record_video:
+        env.start_video_recording(stride=12)
     meta, img = env.look_at_scene()
     memory: dict[str, Any] = {"goal": task.instruction, "phase": "start", "known_coords": {}}
     recent: list[dict[str, Any]] = []
@@ -480,6 +516,14 @@ def run_vlm_task(
     task_dir = out_dir / label / f"{task.suite}__{task.name}"
     task_dir.mkdir(parents=True, exist_ok=True)
     env.save_image(final_front, task_dir / "final_front.png")
+    video_path_str: str | None = None
+    if record_video:
+        frames = env.stop_video_recording()
+        vid_out = Path("elrobot_sim/renders/videos") / f"{label}__{task.suite}__{task.name}.mp4"
+        saved = _write_mp4(frames, vid_out, fps=24)
+        if saved:
+            video_path_str = str(saved)
+            print(f"  => VIDEO saved ({len(frames)} frames) -> {saved}", flush=True)
 
     result = {
         "robot": "normacore_elrobot_7dof",
@@ -606,6 +650,8 @@ def main() -> None:
     parser.add_argument("--test-oracle", action="store_true", help="Run scripted pick-and-place verification")
     parser.add_argument("--no-real-calib", action="store_true", help="Disable real calibration files and use default BOM preset")
     parser.add_argument("--suite", choices=["simple", "hard", "ood", "all"], default="all")
+    parser.add_argument("--tasks", nargs="+", default=None, help="Optional subset of task names to run")
+    parser.add_argument("--record-video", action="store_true", help="Save side-by-side Front+Wrist H.264 MP4 per episode ($0 extra API cost)")
     parser.add_argument("--backend", choices=["gemini", "anthropic", "openai", "ollama"], default="gemini")
     parser.add_argument("--model", default="gemini-4-hydrogen")
     parser.add_argument("--label", default="gemini_4_hydrogen")
@@ -618,7 +664,11 @@ def main() -> None:
         print(json.dumps(res, indent=2))
         return
 
-    selected = [t for t in EL_TASKS if args.suite == "all" or t.suite == args.suite]
+    selected = [
+        t for t in EL_TASKS
+        if (args.tasks is not None and t.name in args.tasks)
+        or (args.tasks is None and (args.suite == "all" or t.suite == args.suite))
+    ]
     results: list[dict[str, Any]] = []
     frames: list[tuple[str, np.ndarray]] = []
     for t in selected:
@@ -629,6 +679,8 @@ def main() -> None:
             label=args.label,
             out_dir=args.out_dir,
             base_url=args.base_url,
+            use_real_calibration=not args.no_real_calib,
+            record_video=args.record_video,
         )
         results.append(r)
         tag = "PASS" if r["success"] else f"FAIL ({r['score']:.2f})"

@@ -22,11 +22,15 @@ from typing import Any, Literal
 
 import mujoco
 import numpy as np
+import yaml
 from PIL import Image
 
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 SCENE_XML = ASSETS_DIR / "elrobot_scene.xml"
+DEFAULT_CALIB_DIR = Path(__file__).resolve().parent / "camera_calibration" / "results"
+# Joint-1 yaw axis offset from base_link origin along world +X (matches elrobot_fk.py)
+BASE_YAW_AXIS_OFFSET_X = 0.042489
 
 # ElRobot (430 mm reach, 7+1 DOF) safe tabletop manipulation bounds (meters from base)
 WORKSPACE_BOUNDS_LO = np.array([0.13, -0.17, 0.012], dtype=np.float64)
@@ -75,6 +79,8 @@ class ElRobotToolEnv:
         front_cam_pitch_deg: float = 45.0,
         front_cam_fovy_deg: float = 38.0,  # Logitech C270 (NormaCore BOM, 60 deg DFOV @ 4:3)
         wrist_cam_fovy_deg: float = 76.0,  # Innomaker U20CAM-1080P (NormaCore BOM)
+        use_real_calibration: bool = False,
+        calibration_dir: Path | None = None,
     ) -> None:
         self.scene = scene
         self.width = int(width)
@@ -87,13 +93,16 @@ class ElRobotToolEnv:
         self._ik_data = mujoco.MjData(self.model)
         self._renderer = mujoco.Renderer(self.model, height=self.height, width=self.width)
 
-        self._configure_cameras(
-            front_height=front_cam_height_m,
-            front_dist=front_cam_dist_m,
-            front_pitch_deg=front_cam_pitch_deg,
-            front_fovy=front_cam_fovy_deg,
-            wrist_fovy=wrist_cam_fovy_deg,
-        )
+        if use_real_calibration:
+            self._apply_real_calibration(calibration_dir or DEFAULT_CALIB_DIR)
+        else:
+            self._configure_cameras(
+                front_height=front_cam_height_m,
+                front_dist=front_cam_dist_m,
+                front_pitch_deg=front_cam_pitch_deg,
+                front_fovy=front_cam_fovy_deg,
+                wrist_fovy=wrist_cam_fovy_deg,
+            )
 
         # 7 arm DOFs (rev_motor_01 .. rev_motor_07)
         self._arm_joint_names = [f"rev_motor_0{i}" for i in range(1, 8)]
@@ -158,6 +167,39 @@ class ElRobotToolEnv:
         self.model.cam_quat[front_id] = quat
         self.model.cam_fovy[front_id] = float(front_fovy)
         self.model.cam_fovy[wrist_id] = float(wrist_fovy)
+
+    def _apply_real_calibration(self, calib_dir: Path) -> None:
+        """Apply real-hardware calibrated intrinsics & hand-eye extrinsics directly to MuJoCo cameras."""
+        ext_path = calib_dir / "extrinsics.yaml"
+        top_int_path = calib_dir / "intrinsics_top_640x480.yaml"
+        wrist_int_path = calib_dir / "intrinsics_wrist_640x480.yaml"
+
+        ext = yaml.safe_load(ext_path.read_text())
+        top_int = yaml.safe_load(top_int_path.read_text())
+        wrist_int = yaml.safe_load(wrist_int_path.read_text())
+
+        # OpenCV (+X right, +Y down, +Z forward) -> MuJoCo (+X right, +Y up, +Z -forward)
+        cv_to_mj = np.diag([1.0, -1.0, -1.0])
+
+        front_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "front")
+        T_w_top = np.asarray(ext["top_camera"]["T_world_to_cam"], dtype=np.float64)
+        pos_top = T_w_top[:3, 3].copy()
+        pos_top[0] += BASE_YAW_AXIS_OFFSET_X  # align Joint-1 yaw origin with base_link origin
+        R_top_mj = T_w_top[:3, :3] @ cv_to_mj
+        q_top = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(q_top, R_top_mj.flatten())
+        self.model.cam_pos[front_id] = pos_top
+        self.model.cam_quat[front_id] = q_top
+        self.model.cam_fovy[front_id] = float(top_int["fov_vertical_deg"])
+
+        wrist_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "handcam_rgb")
+        T_gb_w = np.asarray(ext["wrist_camera"]["T_gripper_base_to_cam"], dtype=np.float64)
+        R_w_mj = T_gb_w[:3, :3] @ cv_to_mj
+        q_w = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(q_w, R_w_mj.flatten())
+        self.model.cam_pos[wrist_id] = T_gb_w[:3, 3]
+        self.model.cam_quat[wrist_id] = q_w
+        self.model.cam_fovy[wrist_id] = float(wrist_int["fov_vertical_deg"])
 
     def _set_free_body(self, body_name: str, xyz: tuple[float, float, float]) -> None:
         bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, body_name)

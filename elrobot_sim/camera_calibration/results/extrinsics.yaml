@@ -1,0 +1,141 @@
+square_mm: 26.714285714285715
+board_type: charuco
+wrist_camera_id: '0x21100002c7f4a60'
+solver_stats:
+  best_initial_solver: TSAI
+  selected_solution: PARK (SE3 closed-form, least sensitive to arm backlash)
+  initial_solvers:
+    PARK:
+      board_pos_std_mm: 7.55
+      board_rot_std_deg: 2.03
+    TSAI:
+      board_pos_std_mm: 7.55
+      board_rot_std_deg: 2.03
+    HORAUD:
+      board_pos_std_mm: 7.55
+      board_rot_std_deg: 2.03
+    DANIILIDIS:
+      board_pos_std_mm: 7.93
+      board_rot_std_deg: 2.03
+  refined_reproj_rms_px: 9.845
+  refined_board_pos_std_mm: 7.55
+  refined_board_rot_std_deg: 2.03
+  num_poses_total: 28
+  num_poses_inliers: 28
+  dropped_outlier_indices: []
+wrist_camera:
+  position_in_gripper_base_mm:
+    right_x: 5.64
+    forward_y: 30.6
+    up_z: 69.72
+  position_in_tcp_mm:
+    right_x: 3.84
+    forward_y: -73.4
+    up_z: 69.42
+  angles_deg:
+    tilt_down_toward_jaws_pitch: 26.04
+    total_angle_from_gripper_forward_axis: 26.08
+    horizontal_yaw_right: -1.51
+    horizon_roll: 2.84
+    image_upside_down: false
+  optical_axis_in_gripper_xyz:
+  - -0.0236
+  - 0.8982
+  - -0.439
+  T_gripper_base_to_cam:
+  - - 0.998767
+    - -0.043647
+    - -0.023636
+    - 0.005643
+  - - 0.002042
+    - -0.439648
+    - 0.898168
+    - 0.030599
+  - - -0.049594
+    - -0.897109
+    - -0.439017
+    - 0.069719
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+  T_tcp_to_cam:
+  - - 0.998767
+    - -0.043647
+    - -0.023636
+    - 0.003843
+  - - 0.002042
+    - -0.439648
+    - 0.898168
+    - -0.073401
+  - - -0.049594
+    - -0.897109
+    - -0.439017
+    - 0.069419
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+stationary_board_in_world:
+  position_mm:
+  - 197.78
+  - -103.68
+  - 21.97
+  tilt_from_horizontal_deg: 2.24
+  T_world_to_board:
+  - - -0.00115
+    - 0.999235
+    - 0.039079
+    - 0.197782
+  - - 0.999998
+    - 0.00122
+    - -0.00175
+    - -0.103682
+  - - -0.001796
+    - 0.039077
+    - -0.999235
+    - 0.021972
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+top_camera_id: '0x21300002c7f4a60'
+top_camera:
+  position_in_robot_base_mm:
+    forward_x: 451.88
+    left_y: -24.27
+    height_z: 385.43
+  angles_deg:
+    tilt_down_from_horizontal: 47.23
+    angle_from_straight_down: 42.77
+    azimuth_xy: -173.13
+    horizon_roll: -0.97
+  optical_axis_in_world_xyz:
+  - -0.6742
+  - -0.0812
+  - -0.7341
+  T_world_to_cam:
+  - - -0.101477
+    - 0.73157
+    - -0.674172
+    - 0.451879
+  - - 0.994695
+    - 0.063136
+    - -0.081211
+    - -0.024271
+  - - -0.016847
+    - -0.678837
+    - -0.734096
+    - 0.385426
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+  relative_to_tablet_plane:
+    height_above_tablet_mm: 353.4
+    distance_to_board_origin_mm: 450.5
+    tilt_down_from_horizontal_deg: 45.02
+    angle_from_straight_down_deg: 44.98
+  num_top_captures: 6
+  top_capture_std_mm: 0.13
+  top_capture_std_deg: 0.04

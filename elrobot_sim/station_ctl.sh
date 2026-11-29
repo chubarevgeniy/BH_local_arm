@@ -48,7 +48,7 @@ case "${cmd}" in
       cp ./station.yaml.example ./station.yaml
     fi
     echo "[station_ctl] Starting NormaCore Station (UI: http://localhost:8889 | WS: ws://localhost:8889/api)..."
-    exec ./station/station --config station.yaml
+    exec ./station/station --config station.yaml --web
     ;;
 
   check)

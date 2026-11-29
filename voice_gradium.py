@@ -73,52 +73,60 @@ class GradiumRobotNarrator:
     def rephrase_thought_local(
         self,
         step: int,
-        tool: str,
-        args: dict[str, Any] | None,
-        thought: str,
+        new_note: str,
+        prev_note: str = "",
         narrator_model: str = "qwen3.5:2b",
         ollama_host: str = "http://127.0.0.1:11434",
-        min_gap_steps: int = 4,
-        last_spoken_step: int = -99,
     ) -> str | None:
-        """Use a tiny local Ollama LLM (e.g. qwen3.5:2b) to turn raw robot memory/tool
-        steps into lively, natural 1-sentence first-person speech — or SILENT for micro-hops."""
-        args = args or {}
-        # Trigger live LLM narration only on meaningful robot actions, not repetitive move_to hops
-        is_key_event = step == 1 or tool in ("rotate_gripper", "set_gripper", "done")
-        if not is_key_event:
+        """Pure thought-to-speech paraphraser (runs identically in sim & on real hardware).
+
+        Takes ONLY the control model's actual internal thought/memory note (previous -> current)
+        and uses a small local Ollama model (default `qwen3.5:2b`) to voice the robot's
+        reasoning/plan aloud in lively first-person English (or SILENT if nothing new changed).
+        """
+        new_clean = re.sub(r"\s+", " ", (new_note or "").strip())
+        prev_clean = re.sub(r"\s+", " ", (prev_note or "").strip())
+        if not new_clean or new_clean == prev_clean:
             return None
 
-        action_hint = {
-            "project_image_point": "measuring the 3D position of an object from the camera",
-            "look_at_scene": "inspecting the table from the front camera",
-            "look_overhead": "scanning the workspace from above",
-            "rotate_gripper": f"rotating the wrist by {args.get('yaw_deg', 0)} degrees to match the cube angle",
-            "set_gripper": (
-                "closing the gripper jaws to pick up a cube"
-                if str(args.get("state", "")).lower() == "close"
-                else "opening the gripper jaws to release the cube in place"
-            ),
-            "done": "finishing the task and lifting the arm clear",
-        }.get(tool, f"executing {tool}")
+        # Strip numeric coordinates/pixel tuples BEFORE giving to 2B so it focuses purely on reasoning & intent
+        def _strip_coords(txt: str) -> str:
+            txt = re.sub(r"~?\s*(?:px\s*)?\([^)]*\)", "", txt)
+            txt = re.sub(r"\bat\s+z\s*=\s*[0-9.]+", "", txt)
+            txt = re.sub(r"\bto\s+z\s*=\s*[0-9.]+", "", txt)
+            txt = re.sub(r"\bz\s*=\s*[0-9.]+", "", txt)
+            txt = re.sub(r"\bworld\s+xy\b", "position", txt)
+            txt = re.sub(r"\bworld\b", "3D position", txt)
+            txt = re.sub(r"\s+", " ", txt).strip()
+            return txt
+
+        # Extract strictly the newly changed sentences in the 4B controller's thought
+        new_sents = [s.strip().rstrip(".") for s in re.split(r"\.\s+", new_clean) if s.strip()]
+        prev_sents = {s.strip().rstrip(".") for s in re.split(r"\.\s+", prev_clean) if s.strip()}
+        delta_sents = [s for s in new_sents if s not in prev_sents]
+        if not delta_sents:
+            return None
+        delta_human = _strip_coords(". ".join(delta_sents) + ".")
+
+        # Skip tiny low-level motion-only updates so we voice real reasoning/plan transitions
+        low = delta_human.lower()
+        meaningful_kw = (
+            "task:", "grasped", "released", "placed", "next:", "verifying",
+            "complete", "yaw", "locate", "seen", "calling done", "projecting",
+        )
+        if step > 1 and not any(k in low for k in meaningful_kw):
+            return None
 
         system_prompt = (
-            "You are the lively, concise first-person voice of an autonomous desktop robot arm. "
-            "Turn the robot's current action and raw controller note into ONE natural spoken English sentence "
-            "(7 to 14 words) explaining what you are doing right now to a human watching.\n"
-            "Strict rules:\n"
-            "- Describe ONLY what is happening in THIS exact action — never claim you already grasped or finished unless the action says so.\n"
-            "- Never say raw coordinates, decimals, pixel values, or tool names.\n"
-            "- Never repeat a phrase you already said.\n"
-            "- Output ONLY the single spoken sentence (no quotes, no prefix, no markdown)."
+            "You translate a robot arm's brief technical notepad thought into ONE natural, lively "
+            "first-person spoken thought (6 to 13 words max, thinking aloud).\n"
+            "Rules:\n"
+            "- Reflect ONLY the exact observation or plan in the given note.\n"
+            "- Sound genuinely conversational and reflective (thinking out loud, not robotic).\n"
+            "- Never include numbers, degrees, coordinates, or the words 'calling done'.\n"
+            "- Output ONE complete short sentence ending in a period or exclamation mark. Nothing else."
         )
-        prev_txt = " | ".join(self._spoken_history[-4:]) if self._spoken_history else "(none yet)"
-        user_prompt = (
-            f"Current action: {action_hint}\n"
-            f"Controller note: {thought or '(none)'}\n"
-            f"Previously spoken (do NOT repeat): {prev_txt}\n"
-            "One lively first-person sentence:"
-        )
+        user_prompt = f"Robot notepad thought: {delta_human}\nNatural spoken thought aloud:"
         payload = {
             "model": narrator_model,
             "messages": [
@@ -127,7 +135,7 @@ class GradiumRobotNarrator:
             ],
             "stream": False,
             "think": False,
-            "options": {"temperature": 0.45, "num_predict": 48},
+            "options": {"temperature": 0.5, "num_predict": 64},
         }
         req = urllib.request.Request(
             f"{ollama_host.rstrip('/')}/api/chat",
@@ -144,28 +152,38 @@ class GradiumRobotNarrator:
         text = str((body.get("message") or {}).get("content") or "").strip()
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
         text = text.strip("\"'` \n")
-        if not text or text.upper().startswith("SILENT"):
+        if not text or text.upper().startswith("SILENT") or len(text.split()) < 4:
             return None
         text = re.sub(r"\s+", " ", text)
+        # Keep only first complete sentence if model emitted two
+        m_sent = re.match(r"^([^.!?]+[.!?])", text)
+        if m_sent:
+            text = m_sent.group(1).strip()
+        if len(text.split()) < 4:
+            return None
         if len(text) > 115:
             text = text[:112].rsplit(" ", 1)[0] + "."
+        # Python-level dedup against recent utterances so tiny 2B never repeats itself
+        new_words = set(re.findall(r"[a-z]+", text.lower()))
+        for old in self._spoken_history[-4:]:
+            old_words = set(re.findall(r"[a-z]+", old.lower()))
+            if new_words and len(new_words & old_words) / max(1, len(new_words | old_words)) > 0.62:
+                return None
         self._spoken_history.append(text)
         return text
 
     def on_step_llm(
         self,
         step: int,
-        tool: str,
-        args: dict[str, Any] | None,
-        thought: str,
+        new_note: str,
+        prev_note: str = "",
         narrator_model: str = "qwen3.5:2b",
     ) -> str | None:
-        """Live real-robot helper: rephrase controller thought with local 2B LLM and speak via Gradium."""
+        """Live real-robot & sim helper: voice the 4B controller's thought via local 2B LLM + Gradium."""
         phrase = self.rephrase_thought_local(
             step=step,
-            tool=tool,
-            args=args,
-            thought=thought,
+            new_note=new_note,
+            prev_note=prev_note,
             narrator_model=narrator_model,
         )
         if phrase:

@@ -32,16 +32,16 @@ from elrobot_sim.sim_tools import CUBE_HALF_M
 from voice_gradium import GradiumRobotNarrator
 
 WIDTH = 1920
-HEIGHT = 1080
+HEIGHT = 1088  # exact multiple of 16 -> zero codec resize blur!
 FPS = 24
 HEADER_H = 68
 PAD_X = 10
-PAD_Y = 8
+PAD_Y = 12
 GAP = 12
 CELL_W = (WIDTH - 2 * PAD_X - GAP) // 2  # 944
 CELL_H = (HEIGHT - HEADER_H - 2 * PAD_Y - GAP) // 2  # 492
-CELL_HEAD_H = 40
-CELL_CAM_H = 354  # two 472x354 (exact 4:3) views side-by-side
+CELL_HEAD_H = 44
+CELL_CAM_H = 350  # two 472x350 views side-by-side
 CELL_LOG_H = CELL_H - CELL_HEAD_H - CELL_CAM_H  # 98
 
 BG_DARK = (11, 17, 32)
@@ -82,11 +82,11 @@ def _load_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.F
     return ImageFont.load_default()
 
 
-F_MASTER = _load_font(23, bold=True)
+F_MASTER = _load_font(22, bold=True)
 F_SUB = _load_font(14, bold=False)
-F_CLOCK = _load_font(20, bold=True, mono=True)
-F_MODEL = _load_font(17, bold=True)
-F_TAG = _load_font(13, bold=False)
+F_CLOCK = _load_font(19, bold=True, mono=True)
+F_MODEL = _load_font(16, bold=True)
+F_TAG = _load_font(12, bold=False)
 F_PILL = _load_font(13, bold=True)
 F_CAM = _load_font(12, bold=True)
 F_LOG_OLD = _load_font(13, bold=False, mono=True)
@@ -342,6 +342,7 @@ def replay_model_timeline(
 
         exec_t0 = cur_t
         exec_t1 = cur_t + exec_dur_real
+        exec_pill = f"EXEC · {tool}" if tool not in ("rotate_gripper", "set_gripper") else f"EXEC · {tool_short}"
         segments.append(
             Segment(
                 t0_real=exec_t0,
@@ -350,7 +351,7 @@ def replay_model_timeline(
                 step_num=step_num,
                 total_steps=total_steps,
                 tool=tool,
-                status_pill=f"EXEC · {tool_short}",
+                status_pill=exec_pill,
                 frames=step_frames,
                 recent_logs=list(rolling_logs[-2:]),
             )
@@ -460,59 +461,51 @@ def _render_cell(
     mid_x = CELL_W // 2
     draw.line([(mid_x, CELL_HEAD_H), (mid_x, CELL_HEAD_H + CELL_CAM_H)], fill=(30, 41, 59), width=2)
 
-    # Camera corner labels
-    draw.rounded_rectangle([8, CELL_HEAD_H + 8, 76, CELL_HEAD_H + 28], radius=4, fill=(15, 23, 42))
-    draw.text((16, CELL_HEAD_H + 11), "FRONT", fill=(203, 213, 225), font=F_CAM)
-    draw.rounded_rectangle([mid_x + 8, CELL_HEAD_H + 8, mid_x + 76, CELL_HEAD_H + 28], radius=4, fill=(15, 23, 42))
-    draw.text((mid_x + 16, CELL_HEAD_H + 11), "WRIST", fill=(203, 213, 225), font=F_CAM)
+    # Camera corner labels (FRONT at top-left, WRIST at top-right so top-center stays 100% clear for voice subtitle)
+    draw.rounded_rectangle([8, CELL_HEAD_H + 8, 72, CELL_HEAD_H + 28], radius=4, fill=(15, 23, 42))
+    draw.text((15, CELL_HEAD_H + 11), "FRONT", fill=(203, 213, 225), font=F_CAM)
+    draw.rounded_rectangle([CELL_W - 72, CELL_HEAD_H + 8, CELL_W - 8, CELL_HEAD_H + 28], radius=4, fill=(15, 23, 42))
+    draw.text((CELL_W - 64, CELL_HEAD_H + 11), "WRIST", fill=(203, 213, 225), font=F_CAM)
 
-    # Live voice subtitle pill on MLX 8-bit when speaking (1.0x Gradium Phonon 31M via Qwen3.5-2B narrator)
+    # Live voice subtitle pill on MLX 8-bit centered cleanly between FRONT and WRIST badges
     if is_speaking and spoken_text:
-        vtxt = _clean_text(f"“{spoken_text}”", max_chars=74)
+        vtxt = _clean_text(f"“{spoken_text}”", max_chars=70)
         vtw = int(draw.textlength(vtxt, font=F_PILL))
-        vx0 = max(84, (CELL_W - vtw - 28) // 2)
-        vx1 = min(CELL_W - 12, vx0 + vtw + 28)
+        max_w = CELL_W - 172
+        box_w = min(max_w, vtw + 26)
+        vx0 = (CELL_W - box_w) // 2
+        vx1 = vx0 + box_w
         vy0 = CELL_HEAD_H + 6
         vy1 = CELL_HEAD_H + 34
         draw.rounded_rectangle([vx0, vy0, vx1, vy1], radius=8, fill=(8, 47, 73), outline=(34, 211, 238), width=2)
-        draw.text((vx0 + 14, vy0 + 7), vtxt, fill=(224, 242, 254), font=F_PILL)
+        draw.text((vx0 + 13, vy0 + 7), vtxt, fill=(224, 242, 254), font=F_PILL)
 
-    # Thinking overlay pill on camera viewport
+    # Thinking overlay pill on camera viewport (tall clean layout, monospace timer, zero overlap)
     if seg.kind == "think" and not cutoff_freeze:
         rem = max(0.0, seg.t1_real - t_real)
         tot = max(0.1, seg.t1_real - seg.t0_real)
         pct = min(1.0, max(0.0, (t_real - seg.t0_real) / tot))
-        bx0, by0, bx1, by1 = CELL_W // 2 - 145, CELL_HEAD_H + CELL_CAM_H - 44, CELL_W // 2 + 145, CELL_HEAD_H + CELL_CAM_H - 10
+        bx0, by0, bx1, by1 = CELL_W // 2 - 155, CELL_HEAD_H + CELL_CAM_H - 46, CELL_W // 2 + 155, CELL_HEAD_H + CELL_CAM_H - 8
         draw.rounded_rectangle([bx0, by0, bx1, by1], radius=8, fill=(15, 23, 42), outline=BORDER_THINK, width=2)
-        draw.text((bx0 + 14, by0 + 5), f"THINKING...  {tot - rem:.1f}s / {tot:.1f}s", fill=(253, 224, 71), font=F_PILL)
-        # Progress bar
-        bar_w = int((bx1 - bx0 - 24) * pct)
-        draw.rectangle([bx0 + 12, by1 - 7, bx1 - 12, by1 - 3], fill=(51, 65, 85))
-        draw.rectangle([bx0 + 12, by1 - 7, bx0 + 12 + bar_w, by1 - 3], fill=BORDER_THINK)
+        t_lbl = f"THINKING  {tot - rem:4.1f}s / {tot:4.1f}s"
+        draw.text((bx0 + 16, by0 + 6), t_lbl, fill=(253, 224, 71), font=F_LOG_NEW)
+        bar_w = int((bx1 - bx0 - 28) * pct)
+        draw.rectangle([bx0 + 14, by1 - 9, bx1 - 14, by1 - 4], fill=(51, 65, 85))
+        draw.rectangle([bx0 + 14, by1 - 9, bx0 + 14 + bar_w, by1 - 4], fill=BORDER_THINK)
 
-    # Header bar
+    # Header bar (44px tall: clean spacing between title and subtitle)
     head_bg = (14, 34, 52) if tl.has_audio else (20, 30, 50)
     draw.rectangle([0, 0, CELL_W, CELL_HEAD_H], fill=head_bg)
-    draw.text((12, 5), tl.title, fill=(248, 250, 252), font=F_MODEL)
-    draw.text((12, 23), tl.subtitle, fill=(148, 163, 184), font=F_TAG)
+    draw.text((12, 4), tl.title, fill=(248, 250, 252), font=F_MODEL)
+    draw.text((12, 25), tl.subtitle, fill=(148, 163, 184), font=F_TAG)
 
-    # Speaker badge ONLY for MLX 8-bit
-    if tl.has_audio:
-        ax = 432
-        pill_bg = (8, 51, 68) if is_speaking else (30, 41, 59)
-        pill_out = (34, 211, 238) if is_speaking else (71, 85, 105)
-        draw.rounded_rectangle([ax, 7, ax + 202, 33], radius=6, fill=pill_bg, outline=pill_out, width=1)
-        _draw_speaker_icon(draw, ax + 8, 11, speaking=is_speaking, pulse_phase=t_video)
-        lbl = "SPEAKING · LLM→GRADIUM" if is_speaking else "VOICE · LLM→GRADIUM"
-        draw.text((ax + 38, 13), lbl, fill=(186, 230, 253) if is_speaking else (148, 163, 184), font=F_AUDIO)
-
-    # Status / Result pill on right of header
+    # Status / Result pill on right of header (measured first so audio pill never collides)
     if seg.kind == "done":
         pill_bg = (22, 163, 74) if tl.success else (220, 38, 38)
         pill_txt = tl.final_badge
     elif cutoff_freeze:
         pill_bg = (180, 83, 9)
-        pill_txt = f"STEP {seg.step_num}/{tl.total_steps} · → FAIL {tl.score:.2f} @ {tl.finish_real_s:.0f}s"
+        pill_txt = f"STEP {seg.step_num}/{tl.total_steps} | FAIL {tl.score:.2f} @ {tl.finish_real_s:.0f}s"
     elif seg.kind == "think":
         pill_bg = (161, 98, 7)
         pill_txt = seg.status_pill
@@ -522,9 +515,21 @@ def _render_cell(
 
     tw = int(draw.textlength(pill_txt, font=F_PILL))
     px1 = CELL_W - 10
-    px0 = max(640 if tl.has_audio else 450, px1 - tw - 18)
-    draw.rounded_rectangle([px0, 8, px1, 32], radius=6, fill=pill_bg)
-    draw.text((px0 + 9, 13), pill_txt, fill=(255, 255, 255), font=F_PILL)
+    px0 = max(620 if tl.has_audio else 440, px1 - tw - 18)
+    draw.rounded_rectangle([px0, 9, px1, 35], radius=6, fill=pill_bg)
+    draw.text((px0 + 9, 15), pill_txt, fill=(255, 255, 255), font=F_PILL)
+
+    # Speaker badge ONLY for MLX 8-bit (placed strictly to the left of right status pill, pure ASCII)
+    if tl.has_audio:
+        lbl = "SPEAKING | 2B+GRADIUM" if is_speaking else "VOICE | 2B+GRADIUM"
+        aw = int(draw.textlength(lbl, font=F_AUDIO)) + 48
+        ax1 = px0 - 8
+        ax0 = ax1 - aw
+        pill_bg_a = (8, 51, 68) if is_speaking else (30, 41, 59)
+        pill_out_a = (34, 211, 238) if is_speaking else (71, 85, 105)
+        draw.rounded_rectangle([ax0, 9, ax1, 35], radius=6, fill=pill_bg_a, outline=pill_out_a, width=1)
+        _draw_speaker_icon(draw, ax0 + 8, 13, speaking=is_speaking, pulse_phase=t_video)
+        draw.text((ax0 + 38, 15), lbl, fill=(186, 230, 253) if is_speaking else (148, 163, 184), font=F_AUDIO)
 
     # Bottom 2-latest-thoughts reasoning box
     ly0 = CELL_HEAD_H + CELL_CAM_H
@@ -569,31 +574,26 @@ def _build_gradium_audio_track(
     mlx_tl: ModelTimeline,
     speedup: float,
     total_video_s: float,
-    narrator_model: str = "qwen3.5:4b",
+    narrator_model: str = "qwen3.5:2b",
 ) -> tuple[Path, list[tuple[float, float, str]]]:
-    """Rewrite real controller thoughts via local Ollama Qwen3.5 and synthesize at 1.0x via Gradium Phonon 31M."""
+    """Voice ONLY the 4B controller's real internal thoughts via local Qwen3.5-2B stylist -> Gradium 31M (1.0x)."""
     narrator = GradiumRobotNarrator(play_audio=False)
     narrator.reset_episode()
 
     planned: list[tuple[float, str]] = []
-    last_spoken_step = -99
-    print(f"[showdown] Running local thought narrator ({narrator_model}) on {len(mlx_tl.step_events)} real MLX8 steps...", flush=True)
+    prev_note = ""
+    print(f"[showdown] Voicing real 4B internal thoughts via {narrator_model} -> Gradium 31M...", flush=True)
     for ev in mlx_tl.step_events:
         step_num = int(ev["step"])
-        tool = str(ev["tool"])
-        args = ev["args"]
-        thought_input = str((args or {}).get("reason") or ev["full_memory"]) if tool == "done" else str(ev["full_memory"])
+        new_note = str(ev["full_memory"] or "")
         phrase = narrator.rephrase_thought_local(
             step=step_num,
-            tool=tool,
-            args=args,
-            thought=thought_input,
+            new_note=new_note,
+            prev_note=prev_note,
             narrator_model=narrator_model,
-            min_gap_steps=3,
-            last_spoken_step=last_spoken_step,
         )
+        prev_note = new_note
         if phrase:
-            last_spoken_step = step_num
             t_vid = float(ev["t_real"]) / speedup
             planned.append((t_vid, phrase))
             print(f"  [S{step_num:02d} @ {t_vid:4.1f}s] {narrator_model} -> {phrase!r}", flush=True)
@@ -649,7 +649,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Render 2x2 OOD ElRobot Showdown MP4 with Gradium 31M voice")
     parser.add_argument("--out", type=Path, default=Path("media/elrobot_ood_showdown_2x2.mp4"))
     parser.add_argument("--speedup", type=float, default=5.0, help="Uniform video speedup factor (audio stays 1.0x)")
-    parser.add_argument("--narrator-model", type=str, default="qwen3.5:4b", help="Local Ollama model rephrasing robot thoughts")
+    parser.add_argument("--narrator-model", type=str, default="qwen3.5:2b", help="Local Ollama model styling 4B thoughts into speech")
     parser.add_argument(
         "--mlx8-result",
         type=Path,

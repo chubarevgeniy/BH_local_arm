@@ -31,8 +31,10 @@ jobs:
         run: |
           mkdir -p _site
           cp media/clickhouse_dashboard.html _site/index.html
-          cp media/comparison_3x3.mp4 _site/comparison_3x3.mp4
-          cp media/comparison_3x3.png _site/comparison_3x3.png
+          cp media/*.mp4 _site/
+          cp media/*.png _site/
+          cp media/*.jpg _site/
+          ls -lh _site/
 
       - name: Setup Pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5

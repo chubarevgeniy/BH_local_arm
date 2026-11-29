@@ -43,8 +43,16 @@ Every episode runs in MuJoCo built directly from the official `norma-core/norma-
 3. **2B vs 4B Scaling Threshold:** With `640×480` frames and multi-step spatial reasoning + yaw alignment, `Qwen3.5-2B` v4 hits a capacity ceiling (`2/9`, though at `1.39 s/step` — 9× faster than 26B Inkling), whereas **`Qwen3.5-4B` v4 unlocks full Hard + OOD generalization (`8/9`, 4× jump)**.
 4. **Statistical Robustness:** Across all 3 precision tiers of `Qwen3.5-4B` v4 (`N = 27` held-out episodes), the distilled model passes **`23/27 (85.2%)`** overall and **`18/18 (100%)`** on Simple + Hard vs `0/9` untrained base (`p < 0.0001`), backed by **`331` held-out test steps** in Distil Labs (`LLM-as-a-Judge 0.689 → 0.967`, `Judge-RF 0.816 → 0.982`, `ROUGE 0.344 → 0.805`).
 
-### Real Physical NormaCore ElRobot Demo
-> *Live physical-arm video & real-hardware evaluation runs (`elrobot_sim/real_elrobot.py` + NormaCore Station) will be linked here right after morning hardware testing.*
+### Real Physical NormaCore ElRobot Demos (**Zero-Shot Sim-to-Real · 0 Real Training Episodes!**)
+
+Without a single real-robot training episode, our **4.8 GB 100% offline `Qwen3.5-4B` Distilled v4 (`MLX 8-bit`)** transfers zero-shot onto the physical NormaCore ElRobot arm over calibrated USB cameras (`0.13–0.20 px` RMS):
+
+| Real-World Demo | Video (Side-by-Side Front + Wrist) | What Happened (Zero-Shot Sim-to-Real) |
+|---|---|---|
+| **Demo 1 — OOD 2-Cube Tower on Green Pad** | [`media/real_demo_01_tower_green_pad.mp4`](./media/real_demo_01_tower_green_pad.mp4) *(2.5× speed)* | Picked up the blue cube, placed it onto the green pad, grasped the orange cube and stacked it dead-center on top of the blue cube, then lifted clear and verified via `look_at_scene()`. |
+| **Demo 2 — Unseen Deformable Trash + Live Offline Voice 🔊** | [`media/real_demo_02_trash_blue_voice.mp4`](./media/real_demo_02_trash_blue_voice.mp4) *(1.0× real-time + audio)* | Picked up a **crumpled wrapper never seen in simulation** and placed it onto the blue target zone in **13 steps**, while local `Qwen3.5-2B` translated `4B`'s internal thoughts into live **Gradium Phonon 31M** speech! |
+
+> **Watch all 4 videos (2 real-robot + 2 simulation) alongside the live ClickHouse SQL leaderboards on our standalone HTML report:** **[https://chubarevgeniy.github.io/BH_local_arm/](https://chubarevgeniy.github.io/BH_local_arm/)** (`media/clickhouse_dashboard.html`).
 
 ---
 

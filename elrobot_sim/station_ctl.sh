@@ -86,19 +86,51 @@ PYEOF
   handeye)
     ensure_venv
     check_station_port
-    echo "[station_ctl] Launching interactive Hand-Eye calibration (top + wrist)..."
+    WRIST_ID="$("${CALIB_PY}" - "${RESULTS_DIR}/extrinsics.yaml" <<'PYEOF'
+import sys, yaml
+from pathlib import Path
+p = Path(sys.argv[1])
+print(yaml.safe_load(p.read_text()).get("wrist_camera_id", "1") if p.exists() else "1")
+PYEOF
+)"
+    TOP_ID="$("${CALIB_PY}" - "${RESULTS_DIR}/extrinsics.yaml" <<'PYEOF'
+import sys, yaml
+from pathlib import Path
+p = Path(sys.argv[1])
+print(yaml.safe_load(p.read_text()).get("top_camera_id", "0") if p.exists() else "0")
+PYEOF
+)"
+    echo "[station_ctl] Launching interactive Hand-Eye calibration (wrist=${WRIST_ID}, top=${TOP_ID})..."
     cd "${CALIB_DIR}"
-    exec "${CALIB_PY}" calibrate.py handeye --wrist-camera wrist --top-camera top "$@"
+    exec "${CALIB_PY}" calibrate.py handeye \
+      --wrist "${WRIST_ID}" \
+      --top "${TOP_ID}" \
+      --wrist-intrinsics results/intrinsics_wrist_640x480.yaml \
+      --top-intrinsics results/intrinsics_top_640x480.yaml \
+      "$@"
     ;;
 
   intrinsics)
     ensure_venv
     check_station_port
-    cam="${1:-top}"
+    cam_name="${1:-top}"
     shift || true
-    echo "[station_ctl] Launching interactive Intrinsics calibration for camera '${cam}'..."
+    CAM_ID="$("${CALIB_PY}" - "${RESULTS_DIR}/extrinsics.yaml" "${cam_name}" <<'PYEOF'
+import sys, yaml
+from pathlib import Path
+p = Path(sys.argv[1])
+name = sys.argv[2]
+if p.exists():
+    d = yaml.safe_load(p.read_text())
+    key = "top_camera_id" if name == "top" else "wrist_camera_id"
+    print(d.get(key, "0" if name == "top" else "1"))
+else:
+    print("0" if name == "top" else "1")
+PYEOF
+)"
+    echo "[station_ctl] Launching interactive Intrinsics calibration for '${cam_name}' (cam=${CAM_ID})..."
     cd "${CALIB_DIR}"
-    exec "${CALIB_PY}" calibrate.py intrinsics --camera "${cam}" --source station "$@"
+    exec "${CALIB_PY}" calibrate.py intrinsics --source station --camera "${CAM_ID}" --name "${cam_name}" "$@"
     ;;
 
   home)

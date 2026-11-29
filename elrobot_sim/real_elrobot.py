@@ -1,0 +1,838 @@
+"""Real-hardware Gemini visual tool-calling agent for NormaCore ElRobot (7+1 DOF).
+
+Connects to a live NormaCore Station (`ws://localhost:8889/api`), streams both
+calibrated 640x480 cameras (top + wrist) and live ST3215 servo telemetry,
+projects pixels via exact calibrated intrinsics/extrinsics (`cv2.undistortPoints`),
+solves 7-DOF Damped Least-Squares IK directly on `ElRobotFK`, and moves the real
+arm smoothly with strict physical safety limits and side-by-side MP4 recording.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import math
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import yaml
+from websockets.asyncio.client import connect
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LOCAL_CALIB_DIR = Path(__file__).resolve().parent / "camera_calibration"
+FALLBACK_CALIB_DIR = Path("/Users/evgeniichubar/ws/normatest/camera_calibration")
+CALIB_PKG_DIR = LOCAL_CALIB_DIR if (LOCAL_CALIB_DIR / "station_bridge.py").exists() else FALLBACK_CALIB_DIR
+if str(CALIB_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(CALIB_PKG_DIR))
+
+from elrobot_fk import (  # noqa: E402
+    ELROBOT_MOTOR_IDS,
+    JOINT_DIRECTIONS,
+    STEPS_PER_REV,
+    BusSnapshot,
+    ElRobotFK,
+    arc_length,
+)
+from proto_gen import commands_pb2, drivers_pb2, normfs_pb2, st3215_pb2  # noqa: E402
+from station_bridge import StationBridge  # noqa: E402
+
+# Safety workspace bounds (meters, World frame: origin on joint-1 yaw axis at table level)
+# Strictly inside the black desk surface, well clear of table edge and jam jar.
+SAFE_BOUNDS_LO = np.array([0.13, -0.14, 0.014], dtype=np.float64)
+SAFE_BOUNDS_HI = np.array([0.30, 0.14, 0.18], dtype=np.float64)
+
+# Gentle ST3215 motion profile
+DEFAULT_ACC = 24
+DEFAULT_SPEED_STEPS_S = 450
+GRIPPER_TORQUE_LIMIT = 520  # ~52% of max (1000) for safe firm cube grasp
+INTERP_MAX_STEP_RAD = 0.07  # max joint delta per interpolation tick
+INTERP_HZ = 20.0
+
+# Gripper joint-8 target angles (URDF range [0.0, 2.20] rad, JOINT_DIRECTIONS[7] = -1)
+# Verified on real hardware: higher steps -> angle->0.0 -> OPEN; lower steps -> angle->2.20 -> CLOSED
+GRIPPER_OPEN_RAD = 0.15
+GRIPPER_CLOSE_RAD = 2.05
+
+# Natural upright posture for 7-DOF null-space regularization (sub-mm across z=0.014..0.18m)
+Q_NOM = np.array([0.0, 0.15, -0.15, 0.10, 0.0, 1.35, 0.0], dtype=np.float64)
+
+# Safe Gemini API allowlist (Aikido SSRF protection)
+ALLOWED_API_HOSTS = frozenset({"generativelanguage.googleapis.com"})
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+SYSTEM_PROMPT = """You are an expert vision-based robotic manipulation agent controlling a REAL physical 7-DOF NormaCore ElRobot arm with a parallel-jaw gripper and two calibrated 640x480 cameras:
+1. A fixed top/front table camera (`look_at_scene`).
+2. A gripper-mounted wrist camera (`look_wrist`, `look_overhead`).
+
+Respond with ONLY a single valid JSON object (no markdown fences, no extra prose):
+{"thought": "...", "tool": "<tool_name>", "args": {...}}
+
+Available tools:
+- look_at_scene(): Capture the fixed top table camera (640x480).
+- look_wrist(): Capture the gripper wrist camera (640x480).
+- look_overhead(x, y, z): Move wrist above (x, y, z) (z in [0.12, 0.17]) and capture a close top-down wrist view.
+- get_fk_state(): Return live TCP position [x, y, z] in meters, gripper state, and safe workspace bounds.
+- project_image_point(u, v, plane_z): Project normalized pixel (u, v) in [0, 1] x [0, 1] from the MOST RECENTLY VIEWED camera onto horizontal plane z=plane_z (meters). u=0 is left, u=1 is right; v=0 is top, v=1 is bottom.
+- move_to(x, y, z): Smoothly move the gripper jaw tips (TCP) to (x, y, z) meters. Safe bounds: x in [0.13, 0.30], y in [-0.14, 0.14], z in [0.014, 0.18].
+- rotate_gripper(yaw_deg): Rotate the gripper around the vertical axis to `yaw_deg` in [-90, +90] degrees (CCW viewed from above) to align the parallel jaws flat with a rotated cube! Persists across subsequent `move_to()` calls and returns a fresh wrist camera image.
+- set_gripper(state): "open" or "close".
+- done(summary): Call ONLY after visually verifying the task is complete!
+
+CRITICAL REAL-ROBOT TIPS:
+- The cubes on the black table are ~3.0 cm tall (`cube_half = 0.015 m`) and may be rotated at any angle!
+- ALWAYS locate the target cube first using `look_at_scene()` -> `project_image_point(u, v, plane_z=0.015)` (aim at the visual center of the cube, slightly below the top face center so it hits the cube body center at z=0.015m).
+- BEFORE descending to grasp, ALWAYS:
+  1. `set_gripper(state="open")`
+  2. `move_to(x, y, z=0.11)` directly above the projected cube coordinates
+  3. `look_wrist()` to visually refine the exact cube center and check if the cube is rotated!
+  4. If the cube edges are angled relative to the jaws, call `rotate_gripper(yaw_deg)` until the jaws align flat with two opposite faces of the cube!
+  5. Re-project from the wrist image with `project_image_point(u, v, plane_z=0.015)` for millimeter alignment.
+  6. Descend smoothly to `move_to(x, y, z=0.018)` (safe grasp height around cube midpoint).
+  7. `set_gripper(state="close")`.
+  8. Lift smoothly to `move_to(x, y, z=0.12)` and call `look_at_scene()` to VERIFY before calling `done()`!
+- If the cube was missed, open gripper, lift to z=0.14, re-check with `look_wrist()`, and re-grasp cleanly.
+"""
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def _safe_gemini_post(model: str, payload: dict[str, Any], api_key: str, timeout: int = 120) -> dict[str, Any]:
+    if not _SAFE_MODEL_RE.match(model) or ".." in model:
+        raise ValueError(f"Invalid model identifier: {model!r}")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_API_HOSTS:
+        raise ValueError(f"Blocked non-allowlisted host: {parsed.hostname!r}")
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+        if not m:
+            raise ValueError(f"No JSON object found in response: {text[:300]!r}")
+        return json.loads(m.group(0))
+
+
+def _angle_to_steps(idx: int, angle_rad: float, lower: float, upper: float, rmin: int, rmax: int) -> int:
+    a = float(np.clip(angle_rad, lower, upper))
+    span = upper - lower
+    p = (upper - a) / span if JOINT_DIRECTIONS[idx] < 0 else (a - lower) / span
+    p = float(np.clip(p, 0.0, 1.0))
+    length = arc_length(rmin, rmax)
+    return int(round((rmin + p * length) % STEPS_PER_REV))
+
+
+class StationCommandSender:
+    """Dedicated persistent WebSocket writer to NormaCore Station `commands` queue."""
+
+    def __init__(self, url: str = "ws://localhost:8889/api") -> None:
+        self.url = url
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self._thread.start()
+        self._ws: Any = None
+        self._write_id = 1
+        self._connected = False
+        self._run_coro(self._connect())
+
+    def _run_coro(self, coro: Any) -> Any:
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=10.0)
+
+    async def _connect(self) -> None:
+        self._ws = await connect(self.url, max_size=32 * 1024 * 1024)
+        req = normfs_pb2.ClientRequest()
+        req.setup.version = 1
+        await self._ws.send(req.SerializeToString())
+        while True:
+            resp = normfs_pb2.ServerResponse.FromString(await asyncio.wait_for(self._ws.recv(), 5.0))
+            if resp.HasField("setup"):
+                break
+        self._connected = True
+
+    async def _send_st3215_async(self, st_cmd: st3215_pb2.Command) -> int:
+        if self._ws is None:
+            await self._connect()
+        pack = commands_pb2.StationCommandsPack()
+        pack.pack_id = uuid.uuid4().bytes
+        dc = pack.commands.add()
+        dc.command_id = uuid.uuid4().bytes
+        dc.type = drivers_pb2.STC_ST3215_COMMAND
+        dc.body = st_cmd.SerializeToString()
+
+        wid = self._write_id
+        self._write_id += 1
+        req = normfs_pb2.ClientRequest()
+        req.write.write_id = wid
+        req.write.queue_id = "commands"
+        req.write.packets.append(pack.SerializeToString())
+        await self._ws.send(req.SerializeToString())
+        while True:
+            resp = normfs_pb2.ServerResponse.FromString(await asyncio.wait_for(self._ws.recv(), 5.0))
+            if resp.HasField("write") and resp.write.write_id == wid:
+                return int(resp.write.result)
+
+    def sync_write(self, bus_serial: str, address: int, motor_values: list[tuple[int, bytes]]) -> int:
+        cmd = st3215_pb2.Command(target_bus_serial=bus_serial)
+        cmd.sync_write.address = address
+        for mid, val in motor_values:
+            mw = cmd.sync_write.motors.add()
+            mw.motor_id = mid
+            mw.value = val
+        return int(self._run_coro(self._send_st3215_async(cmd)))
+
+    def write_single(self, bus_serial: str, motor_id: int, address: int, value: bytes) -> int:
+        cmd = st3215_pb2.Command(target_bus_serial=bus_serial)
+        cmd.write.motor_id = motor_id
+        cmd.write.address = address
+        cmd.write.value = value
+        return int(self._run_coro(self._send_st3215_async(cmd)))
+
+    def close(self) -> None:
+        if self._ws is not None:
+            try:
+                self._run_coro(self._ws.close())
+            except Exception:
+                pass
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=2.0)
+
+
+class RealElRobotEnv:
+    """Calibrated real-hardware tool environment for NormaCore ElRobot."""
+
+    def __init__(
+        self,
+        station_url: str = "ws://localhost:8889/api",
+        calib_dir: Path | None = None,
+        dry_run: bool = False,
+        record_video: bool = True,
+    ) -> None:
+        self.station_url = station_url
+        self.dry_run = dry_run
+        self.calib_dir = calib_dir or (CALIB_PKG_DIR / "results")
+        self.fk = ElRobotFK(CALIB_PKG_DIR / "elrobot_follower.urdf")
+
+        # Load calibrated intrinsics & extrinsics
+        ext = yaml.safe_load((self.calib_dir / "extrinsics.yaml").read_text(encoding="utf-8"))
+        top_intr = yaml.safe_load((self.calib_dir / "intrinsics_top_640x480.yaml").read_text(encoding="utf-8"))
+        wrist_intr = yaml.safe_load((self.calib_dir / "intrinsics_wrist_640x480.yaml").read_text(encoding="utf-8"))
+
+        self.top_cam_uid = str(ext["top_camera_id"])
+        self.wrist_cam_uid = str(ext["wrist_camera_id"])
+        self.T_world_to_top = np.asarray(ext["top_camera"]["T_world_to_cam"], dtype=np.float64)
+        self.T_grip_to_wrist = np.asarray(ext["wrist_camera"]["T_gripper_base_to_cam"], dtype=np.float64)
+
+        self.K_top = np.asarray(top_intr["camera_matrix"], dtype=np.float64)
+        self.dist_top = np.asarray(top_intr["dist_coeffs"], dtype=np.float64)
+        self.K_wrist = np.asarray(wrist_intr["camera_matrix"], dtype=np.float64)
+        self.dist_wrist = np.asarray(wrist_intr["dist_coeffs"], dtype=np.float64)
+
+        # Start telemetry + camera bridge
+        self.bridge = StationBridge(url=station_url, subscribe_cameras=True)
+        self.bridge.start()
+        if not self.bridge.wait_connected(timeout=6.0):
+            raise RuntimeError(f"Could not connect to NormaCore Station at {station_url}")
+
+        # Wait for motors and both cameras
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 8.0:
+            buses, _ = self.bridge.get_buses()
+            cams = self.bridge.get_cameras()
+            uids = {c.unique_id for c in cams.values()}
+            if buses and self.top_cam_uid in uids and self.wrist_cam_uid in uids:
+                break
+            time.sleep(0.1)
+
+        buses, _ = self.bridge.get_buses()
+        if not buses:
+            raise RuntimeError("No ST3215 motor bus received from Station")
+        self.bus_serial = buses[0].serial
+        uncal = self.fk.uncalibrated_motors(buses[0])
+        if uncal:
+            raise RuntimeError(f"Uncalibrated motors on bus {self.bus_serial}: {uncal}")
+
+        self.sender = None if dry_run else StationCommandSender(station_url)
+        self._last_camera = "top"
+        self._last_image_bgr: np.ndarray | None = None
+        self._gripper_state = "open"
+        self._gripper_yaw_deg = 0.0
+        self._overlay_text = "INIT"
+
+        # Background video capture thread (12 fps)
+        self._video_frames: list[np.ndarray] = []
+        self._video_stop = threading.Event()
+        self._video_thread: threading.Thread | None = None
+        if record_video:
+            self._video_thread = threading.Thread(target=self._video_loop, daemon=True)
+            self._video_thread.start()
+
+    def _video_loop(self) -> None:
+        while not self._video_stop.is_set():
+            top = self._get_cam_frame(self.top_cam_uid)
+            wrist = self._get_cam_frame(self.wrist_cam_uid)
+            if top is not None and wrist is not None:
+                canvas = np.concatenate([top, wrist], axis=1)
+                cv2.rectangle(canvas, (0, 0), (1280, 32), (18, 18, 18), -1)
+                cv2.putText(
+                    canvas,
+                    f"REAL ELROBOT (7+1 DOF) | {self._overlay_text}",
+                    (12, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.58,
+                    (240, 240, 240),
+                    1,
+                    cv2.LINE_AA,
+                )
+                self._video_frames.append(canvas)
+            self._video_stop.wait(1.0 / 12.0)
+
+    def save_video(self, out_path: Path, fps: int = 12) -> Path | None:
+        self._video_stop.set()
+        if self._video_thread is not None:
+            self._video_thread.join(timeout=2.0)
+        if not self._video_frames:
+            return None
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        h, w = self._video_frames[0].shape[:2]
+        cmd = [
+            "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps),
+            "-i", "-", "-an", "-vcodec", "libx264", "-pix_fmt", "yuv420p",
+            "-crf", "22", "-movflags", "+faststart", str(out_path),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if proc.stdin is None:
+            raise RuntimeError("Failed to open ffmpeg stdin")
+        for frame in self._video_frames:
+            proc.stdin.write(frame.tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=60)
+        return out_path
+
+    def close(self) -> None:
+        self._video_stop.set()
+        if self._video_thread is not None:
+            self._video_thread.join(timeout=2.0)
+        if self.sender is not None:
+            self.sender.close()
+        self.bridge.stop()
+
+    def _get_bus(self) -> BusSnapshot:
+        buses, _ = self.bridge.get_buses()
+        for b in buses:
+            if b.serial == self.bus_serial:
+                return b
+        raise RuntimeError(f"Bus {self.bus_serial} not found")
+
+    def _get_cam_frame(self, target_uid: str) -> np.ndarray | None:
+        cams = self.bridge.get_cameras()
+        for f in cams.values():
+            if f.unique_id == target_uid:
+                return f.image_bgr.copy()
+        return None
+
+    def get_live_angles(self) -> np.ndarray:
+        return np.asarray(self.fk.bus_to_angles(self._get_bus()), dtype=np.float64)
+
+    def enable_torque(self, enable: bool = True) -> None:
+        if self.dry_run or self.sender is None:
+            return
+        bus = self._get_bus()
+        if enable:
+            # First set GoalPosition = PresentPosition so enabling torque causes ZERO jump!
+            hold_vals = [
+                (m.id, struct.pack("<BHHH", DEFAULT_ACC, m.steps, 0, DEFAULT_SPEED_STEPS_S))
+                for m in bus.motors
+            ]
+            self.sender.sync_write(self.bus_serial, 0x29, hold_vals)
+            # Gentle torque limit on gripper (motor 8)
+            self.sender.write_single(self.bus_serial, 8, 0x30, struct.pack("<H", GRIPPER_TORQUE_LIMIT))
+        vals = [(mid, bytes([1 if enable else 0])) for mid in ELROBOT_MOTOR_IDS]
+        self.sender.sync_write(self.bus_serial, 0x28, vals)
+        time.sleep(0.15)
+
+    def _send_arm_and_gripper(self, q8: np.ndarray, speed: int = DEFAULT_SPEED_STEPS_S) -> None:
+        if self.dry_run or self.sender is None:
+            return
+        bus = self._get_bus()
+        motor_vals: list[tuple[int, bytes]] = []
+        for idx, mid in enumerate(ELROBOT_MOTOR_IDS):
+            m = bus.motor(mid)
+            if m is None:
+                continue
+            lo, hi = self.fk.limits[idx]
+            steps = _angle_to_steps(idx, float(q8[idx]), lo, hi, m.range_min, m.range_max)
+            motor_vals.append((mid, struct.pack("<BHHH", DEFAULT_ACC, steps, 0, speed)))
+        self.sender.sync_write(self.bus_serial, 0x29, motor_vals)
+
+    def move_joints_smooth(self, target_q7: np.ndarray, gripper_rad: float | None = None, speed: int = DEFAULT_SPEED_STEPS_S) -> None:
+        q_cur = self.get_live_angles()
+        q_goal = q_cur.copy()
+        q_goal[:7] = np.asarray(target_q7, dtype=np.float64)
+        if gripper_rad is not None:
+            q_goal[7] = float(gripper_rad)
+
+        if self.dry_run:
+            tcp = self.fk.fk_tcp_world(q_goal)[:3, 3]
+            print(f"  [DRY-RUN] move_joints_smooth -> TCP={[round(x, 4) for x in tcp]} q_deg={[round(math.degrees(a), 1) for a in q_goal]}")
+            return
+
+        max_delta = float(np.max(np.abs(q_goal - q_cur)))
+        n_steps = max(1, int(math.ceil(max_delta / INTERP_MAX_STEP_RAD)))
+        dt = 1.0 / INTERP_HZ
+        for i in range(1, n_steps + 1):
+            alpha = i / n_steps
+            # Smooth cosine ease-in-out
+            s = 0.5 * (1.0 - math.cos(math.pi * alpha))
+            q_interp = q_cur + s * (q_goal - q_cur)
+            self._send_arm_and_gripper(q_interp, speed=speed)
+            time.sleep(dt)
+        # Wait for servos to settle cleanly
+        t_settle = time.monotonic()
+        while time.monotonic() - t_settle < 3.0:
+            live = self.get_live_angles()
+            if float(np.max(np.abs(live[:7] - q_goal[:7]))) < 0.028:
+                break
+            time.sleep(0.05)
+        time.sleep(0.25)
+
+    # ------------------------------------------------------------------
+    # Pure-NumPy 7-DOF Damped Least-Squares IK on exact ElRobotFK
+    # ------------------------------------------------------------------
+
+    def solve_ik(
+        self,
+        target_xyz: np.ndarray,
+        q_init: np.ndarray | None = None,
+        yaw_deg: float | None = None,
+        max_iters: int = 160,
+        damping: float = 0.030,
+    ) -> tuple[np.ndarray, float, float]:
+        lo = np.array([self.fk.limits[i][0] for i in range(7)], dtype=np.float64)
+        hi = np.array([self.fk.limits[i][1] for i in range(7)], dtype=np.float64)
+        target_xyz = np.asarray(target_xyz, dtype=np.float64)
+
+        az = math.atan2(target_xyz[1], max(0.05, target_xyz[0]))
+        q_pref = Q_NOM.copy()
+        q_pref[0] = float(np.clip(az, lo[0], hi[0]))
+
+        # Vertical (0 deg) for grasps/placements <= 8cm; smoothly pitch forward above 8cm
+        # so rev_motor_06 (+101 deg limit) stays well inside limits while lifting cleanly.
+        des_pitch_deg = 0.0 if target_xyz[2] <= 0.08 else min(36.0, (target_xyz[2] - 0.08) * 400.0)
+        th = math.radians(des_pitch_deg)
+        f_des = np.array([math.sin(th) * math.cos(az), math.sin(th) * math.sin(az), -math.cos(th)])
+
+        # Align wrist camera +Z side along world yaw_deg (CCW from above), projected orthogonal to f_des
+        yaw_c = float(np.clip(self._gripper_yaw_deg if yaw_deg is None else yaw_deg, -90.0, 90.0))
+        yaw_rad = math.radians(yaw_c)
+        c_world = np.array([math.cos(yaw_rad), math.sin(yaw_rad), 0.0], dtype=np.float64)
+        c_des = c_world - float(np.dot(c_world, f_des)) * f_des
+        c_norm = float(np.linalg.norm(c_des))
+        if c_norm > 1e-6:
+            c_des = c_des / c_norm
+        else:
+            c_des = np.array([math.cos(th) * math.cos(az), math.cos(th) * math.sin(az), math.sin(th)])
+        w_ori = 0.22 if target_xyz[2] <= 0.08 else 0.10
+
+        seeds = [q_pref.copy()]
+        if q_init is not None:
+            seeds.insert(0, np.clip(np.asarray(q_init[:7], dtype=np.float64).copy(), lo, hi))
+
+        eps = 1e-4
+        best_q = q_pref.copy()
+        best_cost = 1e9
+        best_pos_err = 1e9
+        best_tilt_deg = 180.0
+
+        for seed in seeds:
+            q = seed.copy()
+            q8 = np.zeros(8, dtype=np.float64)
+            for _ in range(max_iters):
+                q8[:7] = q
+                T = self.fk.fk_tcp_world(q8)
+                pos = T[:3, 3]
+                R = T[:3, :3]
+
+                err_pos = target_xyz - pos
+                err_down = np.cross(R[:, 1], f_des)
+                err_yaw = np.cross(R[:, 2], c_des)
+                err_ori = err_down + 0.55 * err_yaw
+
+                if float(np.linalg.norm(err_pos)) < 1.0e-3 and float(np.linalg.norm(err_down)) < 0.025 and float(np.linalg.norm(err_yaw)) < 0.03:
+                    break
+
+                jp = np.zeros((3, 7), dtype=np.float64)
+                jr = np.zeros((3, 7), dtype=np.float64)
+                for j in range(7):
+                    q_pert = q8.copy()
+                    q_pert[j] += eps
+                    Tp = self.fk.fk_tcp_world(q_pert)
+                    jp[:, j] = (Tp[:3, 3] - pos) / eps
+                    dR = Tp[:3, :3] @ R.T
+                    jr[:, j] = np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0], dR[1, 0] - dR[0, 1]]) / (2.0 * eps)
+
+                J = np.vstack([jp, w_ori * jr])
+                e = np.concatenate([err_pos, w_ori * err_ori])
+                j_pinv = J.T @ np.linalg.inv(J @ J.T + (damping**2) * np.eye(6))
+                null_proj = np.eye(7) - j_pinv @ J
+                q_pref_iter = q_pref.copy()
+                q_pref_iter[6] = q[6]
+                dq = j_pinv @ e + 0.05 * (null_proj @ (q_pref_iter - q))
+                dq = np.clip(dq, -0.25, 0.25)
+                q = np.clip(q + dq, lo, hi)
+
+            q8[:7] = q
+            T = self.fk.fk_tcp_world(q8)
+            pos_err = float(np.linalg.norm(target_xyz - T[:3, 3]))
+            cos_err = float(np.clip(np.dot(T[:3, 1], f_des), -1.0, 1.0))
+            ori_err_deg = math.degrees(math.acos(cos_err))
+            posture_pen = float(np.linalg.norm(q - q_pref))
+            cost = pos_err * 100.0 + ori_err_deg * 0.1 + posture_pen * 0.05
+            if cost < best_cost:
+                best_cost = cost
+                best_q = q.copy()
+                best_pos_err = pos_err
+                best_tilt_deg = ori_err_deg
+
+        return best_q, best_pos_err, best_tilt_deg
+
+    def move_to_home(self) -> dict[str, Any]:
+        """Bring the real arm safely up to clean home pose above the cubes."""
+        self._overlay_text = "Moving to HOME pose"
+        return self.move_to(0.18, 0.0, 0.14, open_first=True)
+
+    # ------------------------------------------------------------------
+    # Agent Tools (identical semantics to MuJoCo sim_tools)
+    # ------------------------------------------------------------------
+
+    def _bgr_to_png_bytes(self, img_bgr: np.ndarray) -> bytes:
+        ok, buf = cv2.imencode(".png", img_bgr)
+        if not ok:
+            raise RuntimeError("Failed to PNG-encode camera frame")
+        return bytes(buf)
+
+    def look_at_scene(self) -> tuple[dict[str, Any], bytes]:
+        self._overlay_text = "look_at_scene()"
+        time.sleep(0.15)
+        frame = self._get_cam_frame(self.top_cam_uid)
+        if frame is None:
+            raise RuntimeError("Top camera frame unavailable")
+        self._last_camera = "top"
+        self._last_image_bgr = frame
+        return {"camera": "top", "width": frame.shape[1], "height": frame.shape[0]}, self._bgr_to_png_bytes(frame)
+
+    def look_wrist(self) -> tuple[dict[str, Any], bytes]:
+        self._overlay_text = "look_wrist()"
+        time.sleep(0.15)
+        frame = self._get_cam_frame(self.wrist_cam_uid)
+        if frame is None:
+            raise RuntimeError("Wrist camera frame unavailable")
+        self._last_camera = "wrist"
+        self._last_image_bgr = frame
+        return {"camera": "wrist", "width": frame.shape[1], "height": frame.shape[0]}, self._bgr_to_png_bytes(frame)
+
+    def look_overhead(self, x: float = 0.18, y: float = 0.0, z: float = 0.14) -> tuple[dict[str, Any], bytes]:
+        z_safe = float(np.clip(z, 0.12, SAFE_BOUNDS_HI[2]))
+        self._overlay_text = f"look_overhead({x:.3f}, {y:.3f}, {z_safe:.3f})"
+        self.move_to(x, y, z_safe)
+        res, img = self.look_wrist()
+        res["tcp_xyz"] = self.get_fk_state()["tcp_xyz"]
+        return res, img
+
+    def get_fk_state(self) -> dict[str, Any]:
+        q = self.get_live_angles()
+        T_tcp = self.fk.fk_tcp_world(q)
+        tcp = T_tcp[:3, 3]
+        return {
+            "tcp_xyz": [round(float(v), 4) for v in tcp],
+            "gripper_yaw_deg": round(float(self._gripper_yaw_deg), 1),
+            "joint_deg": [round(math.degrees(float(a)), 1) for a in q],
+            "gripper_state": self._gripper_state,
+            "workspace_lo": [round(float(v), 3) for v in SAFE_BOUNDS_LO],
+            "workspace_hi": [round(float(v), 3) for v in SAFE_BOUNDS_HI],
+        }
+
+    def project_image_point(self, u: float, v: float, plane_z: float = 0.015) -> dict[str, Any]:
+        """Undistorted calibrated pinhole ray-plane intersection using live FK."""
+        u_c = float(np.clip(u, 0.0, 1.0))
+        v_c = float(np.clip(v, 0.0, 1.0))
+        px = u_c * 640.0
+        py = v_c * 480.0
+
+        if self._last_camera == "top":
+            K, dist = self.K_top, self.dist_top
+            T_world_cam = self.T_world_to_top
+        else:
+            K, dist = self.K_wrist, self.dist_wrist
+            q_live = self.get_live_angles()
+            T_world_cam = self.fk.fk_gripper_base_world(q_live) @ self.T_grip_to_wrist
+
+        pts = np.array([[[px, py]]], dtype=np.float64)
+        undist = cv2.undistortPoints(pts, K, dist)
+        xn, yn = float(undist[0, 0, 0]), float(undist[0, 0, 1])
+        ray_cam = np.array([xn, yn, 1.0], dtype=np.float64)
+        ray_world = T_world_cam[:3, :3] @ ray_cam
+        cam_pos = T_world_cam[:3, 3]
+
+        if ray_world[2] >= -1e-4:
+            return {"camera": self._last_camera, "error": "Ray does not intersect table plane"}
+
+        t = (float(plane_z) - cam_pos[2]) / ray_world[2]
+        pt = cam_pos + t * ray_world
+        res = {
+            "camera": self._last_camera,
+            "u": round(u_c, 3),
+            "v": round(v_c, 3),
+            "plane_z": round(float(plane_z), 3),
+            "world_xyz": [round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(pt[2]), 4)],
+        }
+        self._overlay_text = f"project({self._last_camera} {u_c:.2f},{v_c:.2f}) -> [{pt[0]:.3f},{pt[1]:.3f},{pt[2]:.3f}]"
+        return res
+
+    def move_to(self, x: float, y: float, z: float, open_first: bool = False) -> dict[str, Any]:
+        target = np.clip(np.array([float(x), float(y), float(z)], dtype=np.float64), SAFE_BOUNDS_LO, SAFE_BOUNDS_HI)
+        self._overlay_text = f"move_to({target[0]:.3f}, {target[1]:.3f}, {target[2]:.3f})"
+        q_live = self.get_live_angles()
+        q_sol, pos_err, tilt_deg = self.solve_ik(target, q_init=q_live)
+        if pos_err > 0.015 or tilt_deg > 18.0:
+            return {
+                "error": f"IK rejected for safety: pos_err={pos_err*1000:.1f}mm tilt={tilt_deg:.1f}deg",
+                "requested_xyz": [round(float(v), 4) for v in target],
+            }
+        grip_rad = GRIPPER_OPEN_RAD if open_first else None
+        if open_first:
+            self._gripper_state = "open"
+        self.move_joints_smooth(q_sol, gripper_rad=grip_rad)
+        fk = self.get_fk_state()
+        fk["ik_err_mm"] = round(pos_err * 1000.0, 2)
+        fk["tilt_deg"] = round(tilt_deg, 1)
+        return fk
+
+    def rotate_gripper(self, yaw_deg: float) -> tuple[dict[str, Any], bytes]:
+        """Rotate gripper around vertical axis to `yaw_deg` in [-90, +90] (CCW from above) and return wrist view."""
+        target_yaw = float(np.clip(float(yaw_deg), -90.0, 90.0))
+        self._gripper_yaw_deg = target_yaw
+        self._overlay_text = f"rotate_gripper({target_yaw:+.1f} deg)"
+        q_live = self.get_live_angles()
+        cur_tcp = self.fk.fk_tcp_world(q_live)[:3, 3]
+        target = np.clip(cur_tcp, SAFE_BOUNDS_LO, SAFE_BOUNDS_HI)
+        q_sol, pos_err, tilt_deg = self.solve_ik(target, q_init=q_live, yaw_deg=target_yaw)
+        if pos_err > 0.015 or tilt_deg > 18.0:
+            res, img = self.look_wrist()
+            res["error"] = f"IK rejected for yaw={target_yaw:.1f}deg: pos_err={pos_err*1000:.1f}mm"
+            return res, img
+        self.move_joints_smooth(q_sol)
+        res, img = self.look_wrist()
+        T_now = self.fk.fk_tcp_world(self.get_live_angles())
+        actual_yaw = math.degrees(math.atan2(float(T_now[1, 2]), float(T_now[0, 2])))
+        res["requested_yaw_deg"] = round(target_yaw, 1)
+        res["actual_yaw_deg"] = round(actual_yaw, 1)
+        res["tcp_xyz"] = [round(float(v), 4) for v in T_now[:3, 3]]
+        return res, img
+
+    def set_gripper(self, state: str) -> dict[str, Any]:
+        st = state.strip().lower()
+        if st not in ("open", "close"):
+            return {"error": f"Invalid gripper state: {state!r}"}
+        self._gripper_state = st
+        self._overlay_text = f"set_gripper({st})"
+        target_rad = GRIPPER_OPEN_RAD if st == "open" else GRIPPER_CLOSE_RAD
+        if not self.dry_run:
+            q_live = self.get_live_angles()
+            self.move_joints_smooth(q_live[:7], gripper_rad=target_rad, speed=320)
+            time.sleep(0.3)
+        else:
+            print(f"  [DRY-RUN] set_gripper({st}) -> rad={target_rad:.2f}")
+        return {
+            "gripper_state": st,
+            "gripper_angle_deg": round(math.degrees(float(self.get_live_angles()[7])), 1),
+            "object_between_jaws": bool(st == "close" and math.degrees(float(self.get_live_angles()[7])) < 95.0),
+            "tcp_xyz": self.get_fk_state()["tcp_xyz"],
+        }
+
+
+def run_gemini_episode(
+    env: RealElRobotEnv,
+    task: str,
+    model: str = "gemini-4-hydrogen",
+    max_steps: int = 16,
+) -> dict[str, Any]:
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY not found in environment or .env")
+
+    # Start from clean top-down observation
+    obs_res, obs_png = env.look_at_scene()
+    fk = env.get_fk_state()
+    history_lines: list[str] = [
+        f"TASK: {task}",
+        f"INITIAL_FK: {json.dumps(fk)}",
+        f"INITIAL_OBS: {json.dumps(obs_res)} (attached image is top table camera)",
+    ]
+    current_png = obs_png
+    steps_log: list[dict[str, Any]] = []
+    done_summary: str | None = None
+
+    for step in range(1, max_steps + 1):
+        user_text = "\n".join(history_lines[-14:]) + f"\n\nStep {step}/{max_steps}: Output your next JSON tool call."
+        payload = {
+            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(current_png).decode("ascii")}},
+                        {"text": user_text},
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 16384,
+                "responseMimeType": "application/json",
+            },
+        }
+        t0 = time.monotonic()
+        raw_text = ""
+        for _attempt in range(3):
+            resp = _safe_gemini_post(model, payload, api_key)
+            parts = resp.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            raw_text = "".join(p.get("text", "") for p in parts if "text" in p).strip()
+            if raw_text:
+                break
+            time.sleep(1.0)
+        lat = time.monotonic() - t0
+        action = _extract_json(raw_text)
+        tool = str(action.get("tool", "")).strip()
+        args = action.get("args") or {}
+        thought = str(action.get("thought", ""))
+        print(f"  step {step:02d} ({lat:.1f}s) [{tool}]({args}) | {thought[:100]}")
+
+        if tool == "look_at_scene":
+            res, current_png = env.look_at_scene()
+        elif tool == "look_wrist":
+            res, current_png = env.look_wrist()
+        elif tool == "look_overhead":
+            res, current_png = env.look_overhead(
+                float(args.get("x", 0.20)), float(args.get("y", 0.0)), float(args.get("z", 0.18))
+            )
+        elif tool == "get_fk_state":
+            res = env.get_fk_state()
+        elif tool == "project_image_point":
+            res = env.project_image_point(
+                float(args["u"]), float(args["v"]), float(args.get("plane_z", 0.015))
+            )
+        elif tool == "move_to":
+            res = env.move_to(float(args["x"]), float(args["y"]), float(args["z"]))
+        elif tool == "rotate_gripper":
+            res, current_png = env.rotate_gripper(float(args.get("yaw_deg", 0.0)))
+        elif tool == "set_gripper":
+            res = env.set_gripper(str(args["state"]))
+        elif tool == "done":
+            done_summary = str(args.get("summary", "done"))
+            res = {"status": "done", "summary": done_summary}
+            steps_log.append({"step": step, "tool": tool, "args": args, "result": res, "lat_s": round(lat, 2)})
+            break
+        else:
+            res = {"error": f"Unknown tool: {tool}"}
+
+        print(f"      -> {res}")
+        history_lines.append(f"Step {step} CALL: {tool}({json.dumps(args)}) -> {json.dumps(res)}")
+        steps_log.append({"step": step, "tool": tool, "args": args, "result": res, "lat_s": round(lat, 2)})
+
+    return {"task": task, "model": model, "steps": len(steps_log), "done_summary": done_summary, "log": steps_log}
+
+
+def main() -> None:
+    _load_dotenv(REPO_ROOT / ".env")
+    ap = argparse.ArgumentParser(description="Run Gemini visual tool-calling agent on REAL NormaCore ElRobot")
+    ap.add_argument(
+        "--task",
+        default="Pick up the middle beige/yellow cube from the table and lift it straight up to z=0.12 m, then verify visually with look_at_scene() that the cube is held in the air.",
+    )
+    ap.add_argument("--model", default="gemini-4-hydrogen")
+    ap.add_argument("--max-steps", type=int, default=16)
+    ap.add_argument("--dry-run", action="store_true", help="Do not send motion commands to motors")
+    ap.add_argument("--home-only", action="store_true", help="Only smoothly raise arm to HOME pose and exit")
+    ap.add_argument("--keep-torque", action="store_true", help="Keep servo torque enabled after completion")
+    ap.add_argument("--video-out", default="", help="Output MP4 path")
+    args = ap.parse_args()
+
+    env = RealElRobotEnv(dry_run=args.dry_run, record_video=not args.home_only)
+
+    def _on_sigint(_sig: int, _frame: Any) -> None:
+        print("\n[!] SIGINT received — exiting cleanly.")
+        env.close()
+        sys.exit(130)
+
+    signal.signal(signal.SIGINT, _on_sigint)
+
+    out_video = Path(args.video_out) if args.video_out else (
+        REPO_ROOT / "elrobot_sim" / "renders" / "videos" / f"real_elrobot_{int(time.time())}.mp4"
+    )
+    try:
+        print(f"Connected to ElRobot bus {env.bus_serial} | dry_run={args.dry_run}")
+        print(f"Initial FK: {env.get_fk_state()}")
+        if not args.dry_run:
+            env.enable_torque(True)
+            print("Moving smoothly to HOME pose (0.18, 0.0, 0.14)...")
+            home_fk = env.move_to_home()
+            print(f"HOME FK: {home_fk}")
+
+        if args.home_only:
+            return
+
+        result = run_gemini_episode(env, task=args.task, model=args.model, max_steps=args.max_steps)
+        print(f"\n=== EPISODE DONE: steps={result['steps']} summary={result['done_summary']} ===")
+    finally:
+        if not args.home_only:
+            saved = env.save_video(out_video)
+            if saved:
+                print(f"Saved real dual-camera video: {saved}")
+        env.close()
+
+
+if __name__ == "__main__":
+    main()

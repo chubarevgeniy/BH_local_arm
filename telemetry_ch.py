@@ -457,6 +457,108 @@ def ingest_all(db_path: Path = DEFAULT_DB_PATH, reset: bool = True) -> dict[str,
                 )
                 step_rows.extend(_extract_step_rows_from_sft_rows(ep_id, suite, model, task_type, d.get("rows") or []))
 
+    # 3. Ingest NormaCore ElRobot v4 rotated-cube benchmark results (`elrobot_sim/eval_results_v4/**/result.json`)
+    for p_str in sorted(glob.glob("elrobot_sim/eval_results_v4/**/result.json", recursive=True)):
+        p = Path(p_str)
+        try:
+            res = json.loads(p.read_text())
+        except Exception:
+            continue
+        suite = str(res.get("suite") or "elrobot_simple")
+        model = str(res.get("label") or res.get("model") or "unknown")
+        backend = str(res.get("backend") or "local")
+        task_type = str(res.get("task") or p.parent.name.split("__")[-1])
+        seed = int(res.get("seed") or _seed_for_eval_task(task_type))
+        ep_id = f"{suite}:{model}:{task_type}:{seed}"
+        if ep_id in seen_ep_ids:
+            continue
+        seen_ep_ids.add(ep_id)
+
+        details = res.get("details") if isinstance(res.get("details"), dict) else {}
+        err_mm = _extract_placement_err_mm(details, res)
+        steps_n = int(res.get("steps") or len(res.get("history") or []))
+        avg_lat = float(res.get("avg_latency_s") or 0.0)
+        ep_rows.append(
+            "("
+            + ", ".join(
+                [
+                    _sql_str(ep_id),
+                    _sql_str(p_str),
+                    _sql_str(suite),
+                    _sql_str(model),
+                    _sql_str(backend),
+                    _sql_str(task_type),
+                    str(seed),
+                    "1" if res.get("success") else "0",
+                    _sql_num(res.get("score", 1.0 if res.get("success") else 0.0)),
+                    str(steps_n),
+                    _sql_num(res.get("json_valid_pct", 100.0)),
+                    _sql_num(avg_lat),
+                    _sql_num(round(avg_lat * steps_n, 2)),
+                    _sql_num(res.get("cost_usd", 0.0)),
+                    _sql_num(err_mm, nullable=True),
+                    "1" if res.get("done_called") else "0",
+                    _sql_str(json.dumps(details, ensure_ascii=False)),
+                ]
+            )
+            + ")"
+        )
+        step_rows.extend(_extract_step_rows_from_history(ep_id, suite, model, task_type, res.get("history") or []))
+
+    # 4. Ingest ElRobot v4 training data collection (`elrobot_sim/dataset_v4/*.jsonl`)
+    el_raw_files = sorted(Path("elrobot_sim/dataset_v4").glob("*.jsonl")) if Path("elrobot_sim/dataset_v4").exists() else []
+    for jf in el_raw_files:
+        with jf.open() as f:
+            for line_no, line in enumerate(f, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                seed = int(d.get("seed", line_no))
+                task_type = str(d.get("task_type") or "unknown")
+                model = str(d.get("model") or "claude-haiku-5-5")
+                backend = str(d.get("backend") or "anthropic")
+                suite = "elrobot_collect"
+                ep_id = f"{suite}:{jf.stem}:{model}:{task_type}:{seed}"
+                if ep_id in seen_ep_ids:
+                    continue
+                seen_ep_ids.add(ep_id)
+
+                details = d.get("details") if isinstance(d.get("details"), dict) else {}
+                err_mm = _extract_placement_err_mm(details, d)
+                steps_n = int(d.get("steps") or len(d.get("rows") or []))
+                elapsed = float(d.get("wall_s") or 0.0)
+                avg_lat = float(d.get("avg_latency_s") or 0.0)
+                score = float(d.get("score")) if d.get("score") is not None else (1.0 if d.get("success") else 0.0)
+                ep_rows.append(
+                    "("
+                    + ", ".join(
+                        [
+                            _sql_str(ep_id),
+                            _sql_str(str(jf)),
+                            _sql_str(suite),
+                            _sql_str(model),
+                            _sql_str(backend),
+                            _sql_str(task_type),
+                            str(seed),
+                            "1" if d.get("success") else "0",
+                            _sql_num(score),
+                            str(steps_n),
+                            "100.0",
+                            _sql_num(avg_lat),
+                            _sql_num(elapsed),
+                            _sql_num(d.get("cost_usd", 0.0)),
+                            _sql_num(err_mm, nullable=True),
+                            "1" if d.get("success") else "0",
+                            _sql_str(json.dumps(details, ensure_ascii=False)),
+                        ]
+                    )
+                    + ")"
+                )
+                step_rows.extend(_extract_step_rows_from_sft_rows(ep_id, suite, model, task_type, d.get("rows") or []))
+
     _insert_batches(sess, "robohack.episodes", ep_cols, ep_rows)
     _insert_batches(sess, "robohack.steps", step_cols, step_rows)
     sess.query("OPTIMIZE TABLE robohack.episodes FINAL")
@@ -555,8 +657,10 @@ CANONICAL_MODEL_SQL = """
     multiIf(
         model IN ('claude_opus_55', 'claude-opus-5-5'), 'claude-opus-5-5',
         model IN ('claude_sonnet_55', 'claude-sonnet-5-5'), 'claude-sonnet-5-5',
+        model IN ('claude_haiku_5_5', 'claude-haiku-5-5'), 'claude-haiku-5-5',
         model IN ('gemini_4_hydrogen', 'gemini-4-hydrogen'), 'gemini-4-hydrogen',
         model IN ('inkling_26b', 'inkling_3090', 'inkling-2-mini:26b-a5b-nvfp4', 'inkling-2-mini:26b'), 'inkling-2-mini:26b',
+        model IN ('qwen35_4b_base'), 'qwen3.5:4b (base)',
         model
     )
 """
@@ -583,6 +687,39 @@ UNIFIED_LEADERBOARD_SQL = f"""
         round(avg(avg_latency_s), 2) AS avg_latency_s,
         round(sum(cost_usd), 2) AS total_cost_usd
     FROM robohack.episodes FINAL
+    WHERE suite NOT LIKE 'elrobot_%'
+    GROUP BY canon_model
+    ORDER BY
+        coalesce(ood_pct, -1) DESC,
+        coalesce(hard_pct, -1) DESC,
+        coalesce(simple_pct, -1) DESC,
+        avg_latency_s ASC,
+        total_cost_usd ASC
+"""
+
+ELROBOT_LEADERBOARD_SQL = f"""
+    WITH
+        {CANONICAL_MODEL_SQL} AS canon_model,
+        multiIf(
+            suite = 'elrobot_ood', 'ood',
+            suite = 'elrobot_hard', 'hard',
+            'simple'
+        ) AS tier
+    SELECT
+        canon_model AS model,
+        countIf(tier = 'ood') AS ood_n,
+        countIf(tier = 'ood' AND success = 1) AS ood_ok,
+        if(ood_n > 0, round(100.0 * ood_ok / ood_n, 1), NULL) AS ood_pct,
+        countIf(tier = 'hard') AS hard_n,
+        countIf(tier = 'hard' AND success = 1) AS hard_ok,
+        if(hard_n > 0, round(100.0 * hard_ok / hard_n, 1), NULL) AS hard_pct,
+        countIf(tier = 'simple') AS simple_n,
+        countIf(tier = 'simple' AND success = 1) AS simple_ok,
+        if(simple_n > 0, round(100.0 * simple_ok / simple_n, 1), NULL) AS simple_pct,
+        round(avg(avg_latency_s), 2) AS avg_latency_s,
+        round(sum(cost_usd), 2) AS total_cost_usd
+    FROM robohack.episodes FINAL
+    WHERE suite IN ('elrobot_simple', 'elrobot_hard', 'elrobot_ood')
     GROUP BY canon_model
     ORDER BY
         coalesce(ood_pct, -1) DESC,
@@ -625,7 +762,24 @@ def print_report(db_path: Path = DEFAULT_DB_PATH) -> None:
         f"Models: {totals['models']} | Total Cloud Spend: ${totals['total_cost_usd']:.2f}\n"
     )
 
-    print("--- 1. Unified Model Leaderboard (Sorted: OOD % → Hard % → Simple % → Latency → Total Cost) ---")
+    print("--- 1A. NormaCore ElRobot (7+1 DOF Rotated Cubes + rotate_gripper) Leaderboard ---")
+    print(
+        sess.query(
+            f"""
+            SELECT
+                model,
+                if(ood_n > 0, concat(toString(ood_pct), '% (', toString(ood_ok), '/', toString(ood_n), ')'), '—') AS ood_pct,
+                if(hard_n > 0, concat(toString(hard_pct), '% (', toString(hard_ok), '/', toString(hard_n), ')'), '—') AS hard_pct,
+                if(simple_n > 0, concat(toString(simple_pct), '% (', toString(simple_ok), '/', toString(simple_n), ')'), '—') AS simple_pct,
+                avg_latency_s AS lat_s,
+                total_cost_usd AS total_cost
+            FROM ({ELROBOT_LEADERBOARD_SQL})
+            """,
+            "PrettyCompact",
+        ).data()
+    )
+
+    print("--- 1B. Franka Panda Unified Model Leaderboard (Sorted: OOD % → Hard % → Simple % → Latency → Total Cost) ---")
     print(
         sess.query(
             f"""
@@ -715,6 +869,18 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
         FROM robohack.episodes FINAL
         """,
     )[0]
+    raw_el_rows = run_sql_json(sess, ELROBOT_LEADERBOARD_SQL)
+    elrobot_lb_rows = [
+        {
+            "model": r["model"],
+            "ood": _fmt_tier_cell(r.get("ood_pct"), r.get("ood_ok"), r.get("ood_n")),
+            "hard": _fmt_tier_cell(r.get("hard_pct"), r.get("hard_ok"), r.get("hard_n")),
+            "simple": _fmt_tier_cell(r.get("simple_pct"), r.get("simple_ok"), r.get("simple_n")),
+            "avg_latency_s": f"{float(r['avg_latency_s']):.2f}s",
+            "total_cost_usd": f"${float(r['total_cost_usd']):.2f}",
+        }
+        for r in raw_el_rows
+    ]
     raw_lb_rows = run_sql_json(sess, UNIFIED_LEADERBOARD_SQL)
     leaderboard_rows = [
         {
@@ -739,7 +905,7 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
             round(quantile(0.5)(placement_err_mm), 1) AS med_err_mm,
             round(avg(cost_usd), 3) AS usd_per_ep
         FROM robohack.episodes
-        WHERE suite LIKE 'collect_%'
+        WHERE suite LIKE 'collect_%' OR suite = 'elrobot_collect'
         GROUP BY model, task_type
         ORDER BY model ASC, task_type ASC
         """,
@@ -831,7 +997,11 @@ def generate_dashboard_html(out_path: Path, db_path: Path = DEFAULT_DB_PATH) -> 
     </div>
   </div>
   <div class="card">
-    <h2>1. Unified Model Leaderboard (Sorted: OOD % &rarr; Hard % &rarr; Simple % &rarr; Avg Latency &rarr; Total Cost)</h2>
+    <h2>1A. NormaCore ElRobot (7+1 DOF • Real-Calibrated Cameras • Rotated Cubes + <code>rotate_gripper</code>)</h2>
+    {render_table(elrobot_lb_rows, [("model","Model"),("ood","OOD %"),("hard","Hard %"),("simple","Simple %"),("avg_latency_s","Avg Latency (s)"),("total_cost_usd","Total Cost ($)")])}
+  </div>
+  <div class="card">
+    <h2>1B. Franka Panda Unified Model Leaderboard (Sorted: OOD % &rarr; Hard % &rarr; Simple % &rarr; Avg Latency &rarr; Total Cost)</h2>
     {render_table(leaderboard_rows, [("model","Model"),("ood","OOD %"),("hard","Hard %"),("simple","Simple %"),("avg_latency_s","Avg Latency (s)"),("total_cost_usd","Total Cost ($)")])}
   </div>
   <div class="card">

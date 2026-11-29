@@ -1,9 +1,10 @@
 # NormaCore ElRobot (7+1 DOF) — MuJoCo Sim, Station & Real Camera Calibration (`elrobot_sim/`)
 
 Self-contained sim-to-real workspace for the **NormaCore ElRobot (7+1 DOF)** Follower arm:
-- **MuJoCo Simulation** built from the official `norma-core/norma-core` URDF + STL meshes (`assets/elrobot/`), exposing the exact zero-leakage tool interface (`look_at_scene`, `look_overhead`, `look_wrist`, `get_fk_state`, `project_image_point`, `move_to`, `set_gripper`, `done`).
-- **NormaCore Station Config** (`station.yaml`) + installation guide for live hardware streaming (ST3215 servos + USB UVC cameras over WebSocket `ws://localhost:8889/api`).
-- **Real-Hardware Camera Intrinsics & Hand-Eye Calibration** (`camera_calibration/`) with already-calibrated `640×480` intrinsics & SE(3) Park hand-eye extrinsics (`camera_calibration/results/`).
+- **MuJoCo Simulation** built from the official `norma-core/norma-core` URDF + STL meshes (`assets/elrobot/`), styled matte-black on a wood-grain tabletop, exposing the exact zero-leakage tool interface (`look_at_scene`, `look_overhead`, `look_wrist`, `get_fk_state`, `project_image_point`, `move_to`, `rotate_gripper`, `set_gripper`, `done`) with random cube yaw rotation (`[-45°, +45°]`).
+- **Real-Hardware Controller** (`real_elrobot.py`) speaking directly to NormaCore Station (`ws://localhost:8889/api`) with calibrated undistorted pinhole projection, 7-DOF DLS IK (`rotate_gripper` vertical yaw + sub-mm grasp accuracy), workspace geofence, gentle ST3215 servo interpolation, and dual-camera MP4 recording.
+- **NormaCore Station Config Template** (`station.yaml.example`) + installation guide for live hardware streaming (ST3215 servos + USB UVC cameras over WebSocket `ws://localhost:8889/api`).
+- **Real-Hardware Camera Intrinsics & Hand-Eye Calibration** (`camera_calibration/`) including printable ChArUco (`7×5`) & chessboard (`8×6`) boards (`camera_calibration/boards/`). Local machine configs (`station.yaml`, `camera_calibration/results/`, `camera_calibration/previews/`) are gitignored so the repository stays data-free.
 
 ---
 
@@ -37,6 +38,7 @@ go build -o /path/to/robohack/elrobot_sim/station/station ./software/station/bin
 
 ```bash
 cd elrobot_sim
+cp station.yaml.example station.yaml
 ./station/station --config station.yaml --data-dir station_data
 ```
 
@@ -80,24 +82,29 @@ uv run python calibrate.py handeye --wrist-camera wrist --top-camera top
 
 ---
 
-## 3. Running MuJoCo Simulation & Benchmarks
+### 4. Running on Real Physical ElRobot Hardware (`real_elrobot.py`)
 
-### Oracle Physics & Camera Verification
+With NormaCore Station running (`ws://localhost:8889/api`) and calibrated `camera_calibration/results/*.yaml` on disk:
 
 ```bash
-# Default BOM preset (Logitech C270 front h=30cm, d=50cm, 45deg + Innomaker wrist)
+# Move smoothly to HOME pose (verifies all 8 calibrated ST3215 servos)
+elrobot_sim/camera_calibration/.venv/bin/python -u elrobot_sim/real_elrobot.py --home-only
+
+# Run Gemini 4 Hydrogen on a real manipulation task with dual-camera MP4 recording
+elrobot_sim/camera_calibration/.venv/bin/python -u elrobot_sim/real_elrobot.py \
+  --model gemini-4-hydrogen \
+  --max-steps 24 \
+  --task "Pick up the orange cube and stack it on top of the blue cube, then lift clear and verify with look_at_scene()." \
+  --video-out elrobot_sim/renders/videos/real_stack.mp4
+```
+
+### 5. Running MuJoCo Simulation & Benchmarks
+
+```bash
+# Oracle physics & camera verification (auto-uses camera_calibration/results/ if present, else BOM preset)
 uv run python -m elrobot_sim.eval_elrobot --test-oracle
 
-# Exact Real-Hardware Calibrated Rig (loads camera_calibration/results/*.yaml directly!)
-uv run python -m elrobot_sim.eval_elrobot --test-oracle --use-real-calib
-```
-
-### VLM Benchmark Suite (Simple / Hard / OOD — 9 Tasks)
-
-```bash
+# Full 9-task rotated-cube benchmark (Simple 3 + Hard 3 + OOD 3)
 uv run python -m elrobot_sim.eval_elrobot \
-  --backend gemini --model gemini-4-hydrogen --label gemini_4_hydrogen --suite all
+  --backend gemini --model gemini-4-hydrogen --label gemini_4_hydrogen --suite all --record-video
 ```
-
-- Verified `gemini-4-hydrogen`: **`8/9` (`100%` Simple 3/3, `100%` OOD 3/3, Hard 2/3, avg score `0.94`, `$0.88`)**.
-- Zero-shot cross-embodiment transfer from Panda-trained `Qwen3.5-2B` v2: physically grasped, lifted, and placed 3 cm cube (`blue_to_purple` `score=0.50`, `4.7 cm`).

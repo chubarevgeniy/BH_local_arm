@@ -332,13 +332,27 @@ class RealElRobotEnv:
         if not self.bridge.wait_connected(timeout=6.0):
             raise RuntimeError(f"Could not connect to NormaCore Station at {station_url}")
 
-        # Wait for motors and both cameras
+        # Wait for motors and both cameras (auto-remaps MacBook Thunderbolt hub prefix 0x1.. vs 0x2..)
+        def _resolve_uid(saved_uid: str, live_uids: set[str]) -> str | None:
+            if saved_uid in live_uids:
+                return saved_uid
+            # Match by hub-port + USB VID/PID suffix (drops top hex nibble that changes per MacBook USB-C port)
+            suffix = saved_uid[4:] if saved_uid.startswith("0x") and len(saved_uid) > 6 else saved_uid
+            matches = [u for u in live_uids if u.endswith(suffix)]
+            return matches[0] if len(matches) == 1 else None
+
         t0 = time.monotonic()
         while time.monotonic() - t0 < 8.0:
             buses, _ = self.bridge.get_buses()
             cams = self.bridge.get_cameras()
             uids = {c.unique_id for c in cams.values()}
-            if buses and self.top_cam_uid in uids and self.wrist_cam_uid in uids:
+            r_top = _resolve_uid(self.top_cam_uid, uids)
+            r_wrist = _resolve_uid(self.wrist_cam_uid, uids)
+            if buses and r_top and r_wrist:
+                if r_top != self.top_cam_uid or r_wrist != self.wrist_cam_uid:
+                    print(f"[RealElRobot] Auto-remapped USB camera port: top={r_top}, wrist={r_wrist}", flush=True)
+                self.top_cam_uid = r_top
+                self.wrist_cam_uid = r_wrist
                 break
             time.sleep(0.1)
 

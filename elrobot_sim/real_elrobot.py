@@ -384,7 +384,11 @@ class RealElRobotEnv:
             top = self._get_cam_frame(self.top_cam_uid)
             wrist = self._get_cam_frame(self.wrist_cam_uid)
             if top is not None and wrist is not None:
-                canvas = np.concatenate([top, wrist], axis=1)
+                if top.shape[:2] != (480, 640):
+                    top = cv2.resize(top, (640, 480))
+                if wrist.shape[:2] != (480, 640):
+                    wrist = cv2.resize(wrist, (640, 480))
+                canvas = np.ascontiguousarray(np.concatenate([top, wrist], axis=1), dtype=np.uint8)
                 cv2.rectangle(canvas, (0, 0), (1280, 32), (18, 18, 18), -1)
                 cv2.putText(
                     canvas,
@@ -413,14 +417,29 @@ class RealElRobotEnv:
             "-i", "-", "-an", "-vcodec", "libx264", "-pix_fmt", "yuv420p",
             "-crf", "22", "-movflags", "+faststart", str(out_path),
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if proc.stdin is None:
-            raise RuntimeError("Failed to open ffmpeg stdin")
-        for frame in self._video_frames:
-            proc.stdin.write(frame.tobytes())
-        proc.stdin.close()
-        proc.wait(timeout=60)
-        return out_path
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if proc.stdin is None:
+                raise RuntimeError("Failed to open ffmpeg stdin")
+            for frame in self._video_frames:
+                if frame.shape[:2] != (h, w):
+                    frame = cv2.resize(frame, (w, h))
+                proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+            proc.stdin.close()
+            rc = proc.wait(timeout=120)
+            if rc != 0:
+                err_txt = (proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else "")[-300:]
+                raise RuntimeError(f"ffmpeg rc={rc}: {err_txt}")
+            return out_path
+        except Exception as exc:
+            print(f"[save_video] ffmpeg failed ({exc}); falling back to OpenCV VideoWriter...", flush=True)
+            vw = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (w, h))
+            for frame in self._video_frames:
+                if frame.shape[:2] != (h, w):
+                    frame = cv2.resize(frame, (w, h))
+                vw.write(frame)
+            vw.release()
+            return out_path
 
     def close(self) -> None:
         self._video_stop.set()

@@ -20,8 +20,8 @@
 
   <asset>
     <texture type="skybox" builtin="gradient" rgb1="0.80 0.85 0.92" rgb2="0.45 0.52 0.60" width="512" height="512"/>
-    <texture type="2d" name="table_tex" builtin="checker" rgb1="0.62 0.60 0.56" rgb2="0.58 0.56 0.52" width="256" height="256"/>
-    <material name="table_mat" texture="table_tex" texrepeat="6 6" specular="0.06" shininess="0.1" reflectance="0.02"/>
+    <texture type="2d" name="table_tex" file="wood_table.png"/>
+    <material name="table_mat" texture="table_tex" texrepeat="2 2" specular="0.08" shininess="0.15" reflectance="0.02"/>
     <material name="mat_cube_red" rgba="0.88 0.14 0.14 1" specular="0.2" shininess="0.3"/>
     <material name="mat_cube_blue" rgba="0.14 0.40 0.92 1" specular="0.2" shininess="0.3"/>
     <material name="mat_cube_purple" rgba="0.62 0.22 0.85 1" specular="0.2" shininess="0.3"/>

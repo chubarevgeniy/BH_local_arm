@@ -45,9 +45,9 @@
     <mesh name="Gripper_Gear_v1_1" content_type="model/stl" file="Gripper_Gear_v1_1.stl" scale="0.001 0.001 0.001"/>
     <mesh name="Gripper_Jaw_02_v1_1" content_type="model/stl" file="Gripper_Jaw_02_v1_1.stl" scale="0.001 0.001 0.001"/>
     <mesh name="Gripper_Jaw_01_v1_1" content_type="model/stl" file="Gripper_Jaw_01_v1_1.stl" scale="0.001 0.001 0.001"/>
-    <material name="el_pla" rgba="0.86 0.87 0.90 1" specular="0.25" shininess="0.35"/>
-    <material name="el_servo" rgba="0.12 0.13 0.15 1" specular="0.3" shininess="0.4"/>
-    <material name="el_cam" rgba="0.08 0.09 0.11 1"/>
+    <material name="el_pla" rgba="0.14 0.145 0.16 1" specular="0.22" shininess="0.32"/>
+    <material name="el_servo" rgba="0.07 0.075 0.085 1" specular="0.35" shininess="0.45"/>
+    <material name="el_cam" rgba="0.05 0.055 0.065 1"/>
   </asset>
 
   <worldbody>

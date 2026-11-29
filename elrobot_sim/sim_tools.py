@@ -77,9 +77,9 @@ class ElRobotToolEnv:
         front_cam_height_m: float = 0.30,
         front_cam_dist_m: float = 0.50,
         front_cam_pitch_deg: float = 45.0,
-        front_cam_fovy_deg: float = 38.0,  # Logitech C270 (NormaCore BOM, 60 deg DFOV @ 4:3)
-        wrist_cam_fovy_deg: float = 76.0,  # Innomaker U20CAM-1080P (NormaCore BOM)
-        use_real_calibration: bool = False,
+        front_cam_fovy_deg: float = 38.0,  # Logitech C270 fallback if no calibration files
+        wrist_cam_fovy_deg: float = 76.0,  # Innomaker fallback if no calibration files
+        use_real_calibration: bool = True,
         calibration_dir: Path | None = None,
     ) -> None:
         self.scene = scene
@@ -93,8 +93,9 @@ class ElRobotToolEnv:
         self._ik_data = mujoco.MjData(self.model)
         self._renderer = mujoco.Renderer(self.model, height=self.height, width=self.width)
 
-        if use_real_calibration:
-            self._apply_real_calibration(calibration_dir or DEFAULT_CALIB_DIR)
+        calib_path = calibration_dir or DEFAULT_CALIB_DIR
+        if use_real_calibration and (calib_path / "extrinsics.yaml").exists():
+            self._apply_real_calibration(calib_path)
         else:
             self._configure_cameras(
                 front_height=front_cam_height_m,

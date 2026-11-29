@@ -98,10 +98,9 @@
                     <geom pos="-0.002925 -0.259566 -0.218892" class="el_visual" mesh="Gripper_Base_v1_1" material="el_pla"/>
                     <geom pos="-0.002925 -0.259566 -0.218892" class="el_visual" mesh="ST3215_8_v1_1" material="el_servo"/>
 
-                    <!-- Snap-on Innomaker U20CAM-1080P visual housing & calibrated wrist camera -->
-                    <geom name="wrist_cam_body" type="box" pos="0.0 0.036 0.033" size="0.016 0.010 0.015" contype="0" conaffinity="0" material="el_cam"/>
-                    <geom name="wrist_cam_lens" type="cylinder" pos="0.0 0.048 0.033" quat="0.707107 0.707107 0 0" size="0.007 0.004" contype="0" conaffinity="0" rgba="0.04 0.06 0.10 1"/>
-                    <camera name="handcam_rgb" pos="0.0 0.052 0.033" xyaxes="1 0 0 0 0.342020 0.939693" fovy="76"/>
+                    <!-- Snap-on Innomaker U20CAM-1080P visual housing placed behind calibrated optical center (z=69.7mm) -->
+                    <geom name="wrist_cam_body" type="box" pos="0.0056 0.012 0.0697" size="0.014 0.008 0.014" contype="0" conaffinity="0" material="el_cam"/>
+                    <camera name="handcam_rgb" pos="0.0056 0.0306 0.0697" xyaxes="0.998767 0.002042 -0.049594 0.043647 0.439648 0.897109" fovy="76.86"/>
 
                     <!-- Symmetric parallel-jaw pinch center -->
                     <site name="pinch_site" pos="0.0015 0.091 0.0" size="0.004" group="3" rgba="0 1 0 0.5"/>

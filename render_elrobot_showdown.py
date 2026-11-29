@@ -122,6 +122,7 @@ class ModelTimeline:
     final_badge: str
     segments: list[Segment]
     milestones: dict[str, float]  # milestone_name -> real_time_s
+    step_events: list[dict[str, Any]]  # real-time step events for live 2B LLM thought narration
 
 
 def _clean_text(s: str, max_chars: int = 92) -> str:
@@ -218,6 +219,7 @@ def replay_model_timeline(
 
     segments: list[Segment] = []
     milestones: dict[str, float] = {"start": 0.0}
+    step_events: list[dict[str, Any]] = []
     cur_t = 0.0
     last_frame = init_frame
     rolling_logs: list[tuple[str, str]] = [("INIT", "Task: Stack blue cube on DARK GREEN pad, then red cube on blue.")]
@@ -258,9 +260,18 @@ def replay_model_timeline(
         # Update reasoning log when thought/action arrives
         tool_short = _format_tool_short(tool, args)
         reason_txt = _extract_reasoning(entry, prev_note=prev_mem_note)
-        if isinstance(entry.get("memory"), dict) and entry["memory"].get("note"):
-            prev_mem_note = str(entry["memory"]["note"]).strip()
+        full_mem = str((entry.get("memory") or {}).get("note") or "") if isinstance(entry.get("memory"), dict) else ""
+        if full_mem:
+            prev_mem_note = full_mem.strip()
         rolling_logs.append((f"S{step_num:02d} {tool_short}", reason_txt))
+        step_events.append({
+            "step": step_num,
+            "t_real": cur_t,
+            "tool": tool,
+            "args": args,
+            "thought": reason_txt,
+            "full_memory": full_mem or reason_txt,
+        })
 
         # 2. Execute tool in deterministic MuJoCo replay
         env._video_frames.clear()
@@ -392,6 +403,7 @@ def replay_model_timeline(
         final_badge=final_badge,
         segments=segments,
         milestones=milestones,
+        step_events=step_events,
     )
 
 
@@ -432,10 +444,11 @@ def _draw_speaker_icon(
 def _render_cell(
     tl: ModelTimeline,
     t_real: float,
-    is_speaking: bool,
+    spoken_text: str | None,
     t_video: float,
     cutoff_freeze: bool,
 ) -> np.ndarray:
+    is_speaking = bool(spoken_text and tl.has_audio)
     seg, cam_rgb = _sample_segment(tl, t_real)
     card = Image.new("RGB", (CELL_W, CELL_H), CARD_BG)
     draw = ImageDraw.Draw(card)
@@ -452,6 +465,17 @@ def _render_cell(
     draw.text((16, CELL_HEAD_H + 11), "FRONT", fill=(203, 213, 225), font=F_CAM)
     draw.rounded_rectangle([mid_x + 8, CELL_HEAD_H + 8, mid_x + 76, CELL_HEAD_H + 28], radius=4, fill=(15, 23, 42))
     draw.text((mid_x + 16, CELL_HEAD_H + 11), "WRIST", fill=(203, 213, 225), font=F_CAM)
+
+    # Live voice subtitle pill on MLX 8-bit when speaking (1.0x Gradium Phonon 31M via Qwen3.5-2B narrator)
+    if is_speaking and spoken_text:
+        vtxt = _clean_text(f"“{spoken_text}”", max_chars=74)
+        vtw = int(draw.textlength(vtxt, font=F_PILL))
+        vx0 = max(84, (CELL_W - vtw - 28) // 2)
+        vx1 = min(CELL_W - 12, vx0 + vtw + 28)
+        vy0 = CELL_HEAD_H + 6
+        vy1 = CELL_HEAD_H + 34
+        draw.rounded_rectangle([vx0, vy0, vx1, vy1], radius=8, fill=(8, 47, 73), outline=(34, 211, 238), width=2)
+        draw.text((vx0 + 14, vy0 + 7), vtxt, fill=(224, 242, 254), font=F_PILL)
 
     # Thinking overlay pill on camera viewport
     if seg.kind == "think" and not cutoff_freeze:
@@ -474,12 +498,12 @@ def _render_cell(
 
     # Speaker badge ONLY for MLX 8-bit
     if tl.has_audio:
-        ax = 455
+        ax = 432
         pill_bg = (8, 51, 68) if is_speaking else (30, 41, 59)
         pill_out = (34, 211, 238) if is_speaking else (71, 85, 105)
-        draw.rounded_rectangle([ax, 7, ax + 178, 33], radius=6, fill=pill_bg, outline=pill_out, width=1)
+        draw.rounded_rectangle([ax, 7, ax + 202, 33], radius=6, fill=pill_bg, outline=pill_out, width=1)
         _draw_speaker_icon(draw, ax + 8, 11, speaking=is_speaking, pulse_phase=t_video)
-        lbl = "SPEAKING · GRADIUM" if is_speaking else "AUDIO · GRADIUM 31M"
+        lbl = "SPEAKING · LLM→GRADIUM" if is_speaking else "VOICE · LLM→GRADIUM"
         draw.text((ax + 38, 13), lbl, fill=(186, 230, 253) if is_speaking else (148, 163, 184), font=F_AUDIO)
 
     # Status / Result pill on right of header
@@ -545,28 +569,36 @@ def _build_gradium_audio_track(
     mlx_tl: ModelTimeline,
     speedup: float,
     total_video_s: float,
-) -> tuple[Path, list[tuple[float, float]]]:
-    """Synthesize offline Gradium Phonon 31M callouts at 1.0x speed and mix onto timeline."""
+    narrator_model: str = "qwen3.5:4b",
+) -> tuple[Path, list[tuple[float, float, str]]]:
+    """Rewrite real controller thoughts via local Ollama Qwen3.5 and synthesize at 1.0x via Gradium Phonon 31M."""
     narrator = GradiumRobotNarrator(play_audio=False)
-    ms = mlx_tl.milestones
+    narrator.reset_episode()
 
-    planned: list[tuple[float, str]] = [
-        (0.25, "Offline four B model active. Scanning blue cube and unseen green pad."),
-    ]
-    if "rotate_blue" in ms:
-        planned.append((ms["rotate_blue"] / speedup, "Aligning parallel jaw to rotated blue cube."))
-    if "grasp_blue" in ms:
-        planned.append((ms["grasp_blue"] / speedup, "Blue cube grasped. Placing on the dark green target pad."))
-    if "rotate_red" in ms:
-        planned.append((ms["rotate_red"] / speedup, "Rotated red cube detected. Adjusting gripper yaw."))
-    elif "grasp_red" in ms:
-        planned.append((ms["grasp_red"] / speedup, "Red cube grasped. Stacking onto the blue cube."))
-    if "stack_red" in ms:
-        planned.append((ms["stack_red"] / speedup, "Red cube stacked. Verifying tower alignment."))
-    done_t = ms.get("done", mlx_tl.finish_real_s) / speedup
-    planned.append((done_t, "Task complete. Offline, zero cost, sub-centimeter precision."))
+    planned: list[tuple[float, str]] = []
+    last_spoken_step = -99
+    print(f"[showdown] Running local thought narrator ({narrator_model}) on {len(mlx_tl.step_events)} real MLX8 steps...", flush=True)
+    for ev in mlx_tl.step_events:
+        step_num = int(ev["step"])
+        tool = str(ev["tool"])
+        args = ev["args"]
+        thought_input = str((args or {}).get("reason") or ev["full_memory"]) if tool == "done" else str(ev["full_memory"])
+        phrase = narrator.rephrase_thought_local(
+            step=step_num,
+            tool=tool,
+            args=args,
+            thought=thought_input,
+            narrator_model=narrator_model,
+            min_gap_steps=3,
+            last_spoken_step=last_spoken_step,
+        )
+        if phrase:
+            last_spoken_step = step_num
+            t_vid = float(ev["t_real"]) / speedup
+            planned.append((t_vid, phrase))
+            print(f"  [S{step_num:02d} @ {t_vid:4.1f}s] {narrator_model} -> {phrase!r}", flush=True)
 
-    clips: list[tuple[float, np.ndarray, int]] = []
+    clips: list[tuple[float, np.ndarray, int, str]] = []
     sr_out = 24000
     for desired_t, text in planned:
         wav_path = narrator.synthesize(text)
@@ -580,24 +612,27 @@ def _build_gradium_audio_track(
             f = samples.astype(np.float32) / 2147483648.0
         else:
             f = samples.astype(np.float32)
-        clips.append((desired_t, f, sr_out))
+        clips.append((desired_t, f, sr_out, text))
 
     # Schedule non-overlapping clips at strict 1.0x speech speed
     total_samples = int(math.ceil((total_video_s + 1.0) * sr_out))
     mix = np.zeros(total_samples, dtype=np.float32)
-    speaking_windows: list[tuple[float, float]] = []
-    cursor_s = 0.0
-    gap_s = 0.25
-    for desired_t, audio, sr in clips:
+    speaking_windows: list[tuple[float, float, str]] = []
+    cursor_s = 0.20
+    gap_s = 0.18
+    for idx_c, (desired_t, audio, sr, text) in enumerate(clips):
         start_s = max(desired_t, cursor_s)
         dur_s = len(audio) / float(sr)
+        is_last = idx_c == len(clips) - 1
+        # Keep speech tightly synced to the visible robot action (drop congested intermediate clips, never drop finale)
+        if not is_last and (start_s - desired_t) > 1.8:
+            continue
         if start_s + dur_s > total_video_s + 0.5:
-            # Skip if it would overrun video end
             continue
         i0 = int(start_s * sr)
         i1 = min(total_samples, i0 + len(audio))
         mix[i0:i1] += audio[: i1 - i0]
-        speaking_windows.append((start_s, start_s + dur_s))
+        speaking_windows.append((start_s, start_s + dur_s, text))
         cursor_s = start_s + dur_s + gap_s
 
     peak = float(np.max(np.abs(mix))) if len(mix) else 0.0
@@ -614,6 +649,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Render 2x2 OOD ElRobot Showdown MP4 with Gradium 31M voice")
     parser.add_argument("--out", type=Path, default=Path("media/elrobot_ood_showdown_2x2.mp4"))
     parser.add_argument("--speedup", type=float, default=5.0, help="Uniform video speedup factor (audio stays 1.0x)")
+    parser.add_argument("--narrator-model", type=str, default="qwen3.5:4b", help="Local Ollama model rephrasing robot thoughts")
     parser.add_argument(
         "--mlx8-result",
         type=Path,
@@ -680,8 +716,10 @@ def main() -> None:
         flush=True,
     )
 
-    print("[showdown] Synthesizing 100% offline Gradium Phonon 31M narration (1.0x speed)...", flush=True)
-    wav_path, speaking_windows = _build_gradium_audio_track(tl_mlx8, args.speedup, total_video_s)
+    print(f"[showdown] Synthesizing 100% offline live thoughts ({args.narrator_model} -> Gradium Phonon 31M, 1.0x speed)...", flush=True)
+    wav_path, speaking_windows = _build_gradium_audio_track(
+        tl_mlx8, args.speedup, total_video_s, narrator_model=args.narrator_model
+    )
     print(f"[showdown] Audio track ready ({len(speaking_windows)} voice segments): {wav_path}", flush=True)
 
     tmp_video = Path(tempfile.gettempdir()) / "elrobot_showdown_silent.mp4"
@@ -706,7 +744,11 @@ def main() -> None:
         in_outro = t_video >= active_video_s
         t_real = min(active_real_s, t_video * args.speedup)
 
-        speaking = any(w0 <= t_video <= w1 for w0, w1 in speaking_windows)
+        active_spoken: str | None = None
+        for w0, w1, wtxt in speaking_windows:
+            if w0 <= t_video <= w1:
+                active_spoken = wtxt
+                break
 
         canvas = Image.new("RGB", (WIDTH, HEIGHT), BG_DARK)
         draw = ImageDraw.Draw(canvas)
@@ -722,7 +764,7 @@ def main() -> None:
         )
         draw.text(
             (18, 41),
-            f"NormaCore ElRobot 7+1 DOF · Honest {args.speedup:.1f}× Uniform Speedup (Thinking Pauses Included) · Offline Gradium Phonon 31M Audio (1.0×) on MLX 8-bit",
+            f"NormaCore ElRobot 7+1 DOF · Honest {args.speedup:.1f}× Uniform Speedup (Thinking Pauses) · Offline Voice: Local {args.narrator_model} Thought Narrator → Gradium Phonon 31M (1.0×)",
             fill=(148, 163, 184),
             font=F_SUB,
         )
@@ -741,7 +783,7 @@ def main() -> None:
             cell_arr = _render_cell(
                 tl=tl,
                 t_real=t_real,
-                is_speaking=(speaking and tl.has_audio),
+                spoken_text=(active_spoken if tl.has_audio else None),
                 t_video=t_video,
                 cutoff_freeze=in_outro,
             )

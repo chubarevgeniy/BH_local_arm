@@ -20,7 +20,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +68,109 @@ class GradiumRobotNarrator:
         self._holding = False
         self._grasp_count = 0
         self._completed = False
+        self._spoken_history: list[str] = []
+
+    def rephrase_thought_local(
+        self,
+        step: int,
+        tool: str,
+        args: dict[str, Any] | None,
+        thought: str,
+        narrator_model: str = "qwen3.5:2b",
+        ollama_host: str = "http://127.0.0.1:11434",
+        min_gap_steps: int = 4,
+        last_spoken_step: int = -99,
+    ) -> str | None:
+        """Use a tiny local Ollama LLM (e.g. qwen3.5:2b) to turn raw robot memory/tool
+        steps into lively, natural 1-sentence first-person speech — or SILENT for micro-hops."""
+        args = args or {}
+        # Trigger live LLM narration only on meaningful robot actions, not repetitive move_to hops
+        is_key_event = step == 1 or tool in ("rotate_gripper", "set_gripper", "done")
+        if not is_key_event:
+            return None
+
+        action_hint = {
+            "project_image_point": "measuring the 3D position of an object from the camera",
+            "look_at_scene": "inspecting the table from the front camera",
+            "look_overhead": "scanning the workspace from above",
+            "rotate_gripper": f"rotating the wrist by {args.get('yaw_deg', 0)} degrees to match the cube angle",
+            "set_gripper": (
+                "closing the gripper jaws to pick up a cube"
+                if str(args.get("state", "")).lower() == "close"
+                else "opening the gripper jaws to release the cube in place"
+            ),
+            "done": "finishing the task and lifting the arm clear",
+        }.get(tool, f"executing {tool}")
+
+        system_prompt = (
+            "You are the lively, concise first-person voice of an autonomous desktop robot arm. "
+            "Turn the robot's current action and raw controller note into ONE natural spoken English sentence "
+            "(7 to 14 words) explaining what you are doing right now to a human watching.\n"
+            "Strict rules:\n"
+            "- Describe ONLY what is happening in THIS exact action — never claim you already grasped or finished unless the action says so.\n"
+            "- Never say raw coordinates, decimals, pixel values, or tool names.\n"
+            "- Never repeat a phrase you already said.\n"
+            "- Output ONLY the single spoken sentence (no quotes, no prefix, no markdown)."
+        )
+        prev_txt = " | ".join(self._spoken_history[-4:]) if self._spoken_history else "(none yet)"
+        user_prompt = (
+            f"Current action: {action_hint}\n"
+            f"Controller note: {thought or '(none)'}\n"
+            f"Previously spoken (do NOT repeat): {prev_txt}\n"
+            "One lively first-person sentence:"
+        )
+        payload = {
+            "model": narrator_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0.45, "num_predict": 48},
+        }
+        req = urllib.request.Request(
+            f"{ollama_host.rstrip('/')}/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+
+        text = str((body.get("message") or {}).get("content") or "").strip()
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+        text = text.strip("\"'` \n")
+        if not text or text.upper().startswith("SILENT"):
+            return None
+        text = re.sub(r"\s+", " ", text)
+        if len(text) > 115:
+            text = text[:112].rsplit(" ", 1)[0] + "."
+        self._spoken_history.append(text)
+        return text
+
+    def on_step_llm(
+        self,
+        step: int,
+        tool: str,
+        args: dict[str, Any] | None,
+        thought: str,
+        narrator_model: str = "qwen3.5:2b",
+    ) -> str | None:
+        """Live real-robot helper: rephrase controller thought with local 2B LLM and speak via Gradium."""
+        phrase = self.rephrase_thought_local(
+            step=step,
+            tool=tool,
+            args=args,
+            thought=thought,
+            narrator_model=narrator_model,
+        )
+        if phrase:
+            self.speak(phrase)
+        return phrase
 
     def synthesize(self, text: str) -> Path:
         key = hashlib.sha1(f"{self.model_id}|{self.quant}|{self.voice}|{text}".encode("utf-8")).hexdigest()[:12]

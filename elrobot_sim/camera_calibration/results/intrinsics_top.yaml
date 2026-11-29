@@ -1,0 +1,29 @@
+camera_name: top
+camera_unique_id: '0x21300002c7f4a60'
+source: station
+image_width: 1024
+image_height: 768
+num_samples: 28
+reprojection_rms_px: 0.1968
+fx: 482.184
+fy: 481.853
+cx: 524.648
+cy: 396.465
+fov_horizontal_deg: 93.44
+fov_vertical_deg: 77.1
+camera_matrix:
+- - 482.183702
+  - 0.0
+  - 524.648293
+- - 0.0
+  - 481.852608
+  - 396.465165
+- - 0.0
+  - 0.0
+  - 1.0
+dist_coeffs:
+- 0.071963
+- -0.096428
+- -0.000234
+- -0.000224
+- 0.030657

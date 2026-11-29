@@ -5,6 +5,7 @@ An end-to-end robotics distillation, calibration, and observability platform bui
 > **Headline Result:** On our primary **NormaCore ElRobot** 9-task rotated-cube benchmark (3 Simple + 3 Hard + 3 unseen OOD tasks with random `±45°` cube yaw and a new `rotate_gripper` wrist-yaw tool), our **4.8 GB 8-bit MLX distilled `Qwen3.5-4B` v4** achieves **`8/9 PASS (88.9%, avg score 0.94)`** — **tying `Claude Sonnet 5.5` (8/9, `$2.96`) and `Gemini 4 Hydrogen` (8/9, `$1.10`)**, while running **100% offline at `3.50 s/step` for `$0.00`** and outperforming a **20 GB 26B local baseline (`Inkling-2-Mini 26B`) by 4× (`8/9` vs `2/9`)**!
 
 - **Live Offline ClickHouse Dashboard:** [`media/clickhouse_dashboard.html`](./media/clickhouse_dashboard.html) ([GitHub Pages](https://chubarevgeniy.github.io/BH_local_arm/))
+- **OOD 2×2 Showdown Video (with 100% Offline Gradium Phonon 31M Voice):** [`media/elrobot_ood_showdown_2x2.mp4`](./media/elrobot_ood_showdown_2x2.mp4) (`Qwen3.5-4B Base` vs `Inkling 26B` vs `Claude Sonnet 5.5` vs `Qwen3.5-4B v4 MLX 8-bit`, uniform `5.0×` real-time clock with thinking pauses, `1.0×` voice)
 - **Real-Hardware & Calibration Guide:** [`elrobot_sim/README.md`](./elrobot_sim/README.md)
 
 ---

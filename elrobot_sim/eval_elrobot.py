@@ -470,7 +470,15 @@ def run_vlm_task(
         if tool == "done":
             done_called = True
             print(f"  step {step:02d} ({dt:.2f}s) done({args}) | {thought[:80]}", flush=True)
-            history.append({"step": step, "tool": "done", "args": args, "thought": thought, "result": {"done": True}})
+            history.append({
+                "step": step,
+                "tool": "done",
+                "args": args,
+                "thought": thought,
+                "memory": dict(memory),
+                "latency_s": round(dt, 3),
+                "result": {"done": True},
+            })
             break
 
         try:
@@ -515,7 +523,15 @@ def run_vlm_task(
             res = {"error": f"Tool execution failed: {exc}"}
 
         print(f"  step {step:02d} ({dt:.2f}s) {tool}({args}) -> {res}", flush=True)
-        history.append({"step": step, "tool": tool, "args": args, "thought": thought, "result": res})
+        history.append({
+            "step": step,
+            "tool": tool,
+            "args": args,
+            "thought": thought,
+            "memory": dict(memory),
+            "latency_s": round(dt, 3),
+            "result": res,
+        })
         recent.append({"step": step, "tool": tool, "args": args, "result": res})
 
     ok, score, details = grade_elrobot_task(task, env, init_state)

@@ -524,7 +524,7 @@ def make_contact_sheet(images: list[tuple[str, np.ndarray]], out_path: Path, col
     return out_path
 
 
-def run_oracle_verification(out_dir: Path, use_real_calibration: bool = False) -> dict[str, Any]:
+def run_oracle_verification(out_dir: Path, use_real_calibration: bool = True) -> dict[str, Any]:
     env = ElRobotToolEnv(
         scene="arrange",
         seed=102,
@@ -604,7 +604,7 @@ def run_oracle_verification(out_dir: Path, use_real_calibration: bool = False) -
 def main() -> None:
     parser = argparse.ArgumentParser(description="NormaCore ElRobot MuJoCo benchmark & verification")
     parser.add_argument("--test-oracle", action="store_true", help="Run scripted pick-and-place verification")
-    parser.add_argument("--use-real-calib", action="store_true", help="Load real calibrated intrinsics & hand-eye extrinsics from camera_calibration/results/")
+    parser.add_argument("--no-real-calib", action="store_true", help="Disable real calibration files and use default BOM preset")
     parser.add_argument("--suite", choices=["simple", "hard", "ood", "all"], default="all")
     parser.add_argument("--backend", choices=["gemini", "anthropic", "openai", "ollama"], default="gemini")
     parser.add_argument("--model", default="gemini-4-hydrogen")
@@ -614,7 +614,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.test_oracle:
-        res = run_oracle_verification(Path("elrobot_sim/renders"), use_real_calibration=args.use_real_calib)
+        res = run_oracle_verification(Path("elrobot_sim/renders"), use_real_calibration=not args.no_real_calib)
         print(json.dumps(res, indent=2))
         return
 

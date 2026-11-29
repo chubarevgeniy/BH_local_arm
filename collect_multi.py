@@ -155,8 +155,8 @@ def call_model_with_usage(
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": user_text},
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                        {"type": "text", "text": user_text},
                     ],
                 },
             ],
@@ -190,7 +190,7 @@ def call_model_with_usage(
             ],
             "generationConfig": {
                 "temperature": 0.1,
-                "maxOutputTokens": max(num_predict, 8192),
+                "maxOutputTokens": max(num_predict, 16384),
                 "responseMimeType": "application/json",
             },
         }
@@ -217,10 +217,11 @@ def call_model_with_usage(
         return text, dt, usage, usd
 
     if backend == "ollama":
+        think_val: Any = False if "qwen" in model.lower() else "low"
         payload = {
             "model": model,
             "stream": False,
-            "think": "low",
+            "think": think_val,
             "format": "json",
             "options": {"temperature": 0.1, "num_predict": num_predict},
             "messages": [

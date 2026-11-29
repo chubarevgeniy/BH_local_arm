@@ -38,12 +38,14 @@ COORDINATE CONVENTIONS (IMPORTANT):
 - World coordinates are in meters relative to robot base (0, 0, 0): x in [0.13, 0.34], y in [-0.17, 0.17], z in [0.012, 0.22].
 - Cubes are 3.0 cm wide (table cube center z = 0.015 m; 2nd-level stacked cube center z = 0.045 m; 3rd-level cube center z = 0.075 m).
 - Target pads lie flat on the table at z = 0.00 m (5.6 cm square).
-- To grasp a cube reliably:
+- To grasp a cube reliably (NOTE: cubes may be rotated randomly on the table!):
   1) Ensure gripper is open: set_gripper(state="open").
-  2) Move above the cube: move_to(x, y, z=0.11) and verify alignment in the wrist camera!
-  3) Descend to cube height: move_to(x, y, z=0.017) for a table cube, OR z=0.047 for a 2nd-level stacked cube!
-  4) Close gripper: set_gripper(state="close").
-  5) Lift clear: move_to(x, y, z=0.14).
+  2) Move above the cube: move_to(x, y, z=0.11) and inspect its orientation in the wrist camera!
+  3) If the cube's sides are angled/rotated relative to the parallel jaws (jaws open left-right in the wrist view), call `rotate_gripper(yaw_deg)` (`yaw_deg` in [-90, +90], CCW viewed from above) to align the jaws flat against two parallel faces of the cube (NOT across diagonal corners!). The chosen `yaw_deg` persists across subsequent `move_to()` calls.
+  4) Descend to cube height: move_to(x, y, z=0.017) for a table cube, OR z=0.047 for a 2nd-level stacked cube!
+  5) Close gripper: set_gripper(state="close").
+  6) Lift clear: move_to(x, y, z=0.14).
+  7) Optionally call `rotate_gripper(yaw_deg=0)` (or match the base cube's yaw) before placing/stacking cleanly!
 - To place a cube on a target pad or table spot:
   1) Move above target: move_to(tx, ty, z=0.14).
   2) Lower gently: move_to(tx, ty, z=0.024).
@@ -71,15 +73,16 @@ AVAILABLE TOOLS:
 4. get_fk_state() -> {}
 5. project_image_point(u, v, plane_z) -> {"u": float, "v": float, "plane_z": float}
 6. move_to(x, y, z) -> {"x": float, "y": float, "z": float}
-7. set_gripper(state) -> {"state": "open" | "close"}
-8. done(reason) -> {"reason": str}
+7. rotate_gripper(yaw_deg) -> {"yaw_deg": float}  # vertical-axis wrist yaw in [-90, +90] deg (CCW from above)
+8. set_gripper(state) -> {"state": "open" | "close"}
+9. done(reason) -> {"reason": str}
 
 RESPONSE FORMAT:
 Output ONLY a single valid JSON object (no markdown fences, no extra text):
 {
   "thought": "brief reasoning about what you see and next subgoal",
-  "memory": {"goal": "...", "phase": "...", "known_coords": {}},
-  "tool": "one of the 8 tool names above",
+  "memory": {"note": "concise state and known world coords (<= 30 words)"},
+  "tool": "one of the 9 tool names above",
   "args": { ... }
 }
 """
@@ -229,7 +232,7 @@ def setup_elrobot_task(task: ElTaskSpec, use_real_calibration: bool = True) -> t
     if task.name == "unblock_and_pick":
         # Place PURPLE cube directly on top of RED cube and let physics settle
         red_pos = env.data.sensor("block_red_pos").data.copy()
-        env._set_free_body("block_purple", (float(red_pos[0]), float(red_pos[1]), 0.046))
+        env._set_free_body("block_purple", (float(red_pos[0]), float(red_pos[1]), 0.046), yaw_rad=env._sample_cube_yaw())
         # Hide blue cube off-table so scene matches Panda unblock_and_pick cleanly
         env._set_free_body("block_blue", (2.0, 2.0, CUBE_HALF_M))
         mujoco.mj_forward(env.model, env.data)
@@ -409,7 +412,7 @@ def run_vlm_task(
     if record_video:
         env.start_video_recording(stride=12)
     meta, img = env.look_at_scene()
-    memory: dict[str, Any] = {"goal": task.instruction, "phase": "start", "known_coords": {}}
+    memory: dict[str, Any] = {"note": "starting task"}
     recent: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     latencies: list[float] = []
@@ -427,6 +430,7 @@ def run_vlm_task(
             "task": task.instruction,
             "robot_fk": {
                 "ee_pos_xyz": fk["ee_pos_xyz"],
+                "gripper_yaw_deg": fk["gripper_yaw_deg"],
                 "gripper_closed_ratio": fk["gripper_closed_ratio"],
                 "workspace_bounds": fk["workspace_bounds"],
             },
@@ -498,6 +502,9 @@ def run_vlm_task(
                     z=float(args["z"]),
                 )
                 res = {"reached_xyz": meta["reached_xyz"], "error_m": meta["error_m"]}
+            elif tool == "rotate_gripper":
+                meta, img = env.rotate_gripper(yaw_deg=float(args.get("yaw_deg", 0.0)))
+                res = {"requested_yaw_deg": meta["requested_yaw_deg"], "actual_yaw_deg": meta["actual_yaw_deg"]}
             elif tool == "set_gripper":
                 state = "close" if str(args.get("state", "open")).lower() == "close" else "open"
                 meta, img = env.set_gripper(state)

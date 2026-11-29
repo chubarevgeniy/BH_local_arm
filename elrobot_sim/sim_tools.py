@@ -81,11 +81,13 @@ class ElRobotToolEnv:
         wrist_cam_fovy_deg: float = 76.0,  # Innomaker fallback if no calibration files
         use_real_calibration: bool = True,
         calibration_dir: Path | None = None,
+        random_cube_yaw: bool = True,
     ) -> None:
         self.scene = scene
         self.width = int(width)
         self.height = int(height)
         self.seed = int(seed)
+        self.random_cube_yaw = bool(random_cube_yaw)
         self.rng = np.random.default_rng(seed)
 
         self.model = mujoco.MjModel.from_xml_path(str(SCENE_XML))
@@ -140,6 +142,7 @@ class ElRobotToolEnv:
         self.history: list[StepRecord] = []
         self._step_counter = 0
         self._last_camera: str = "front"
+        self._gripper_yaw_deg: float = 0.0
         self._active_blocks: list[str] = []
         self._active_pads: list[str] = []
         self._video_frames: list[np.ndarray] = []
@@ -236,14 +239,20 @@ class ElRobotToolEnv:
         self.model.cam_quat[wrist_id] = q_w
         self.model.cam_fovy[wrist_id] = float(wrist_int["fov_vertical_deg"])
 
-    def _set_free_body(self, body_name: str, xyz: tuple[float, float, float]) -> None:
+    def _set_free_body(self, body_name: str, xyz: tuple[float, float, float], yaw_rad: float = 0.0) -> None:
         bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, body_name)
         jnt_id = int(self.model.body_jntadr[bid])
         qadr = int(self.model.jnt_qposadr[jnt_id])
         vadr = int(self.model.jnt_dofadr[jnt_id])
         self.data.qpos[qadr : qadr + 3] = xyz
-        self.data.qpos[qadr + 3 : qadr + 7] = [1.0, 0.0, 0.0, 0.0]
+        half = 0.5 * float(yaw_rad)
+        self.data.qpos[qadr + 3 : qadr + 7] = [math.cos(half), 0.0, 0.0, math.sin(half)]
         self.data.qvel[vadr : vadr + 6] = 0.0
+
+    def _sample_cube_yaw(self) -> float:
+        if not self.random_cube_yaw:
+            return 0.0
+        return float(self.rng.uniform(-math.pi / 4.0, math.pi / 4.0))
 
     def _set_mocap_body(self, body_name: str, xyz: tuple[float, float, float]) -> None:
         bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, body_name)
@@ -278,6 +287,7 @@ class ElRobotToolEnv:
         mujoco.mj_resetData(self.model, self.data)
         self.history.clear()
         self._step_counter = 0
+        self._gripper_yaw_deg = 0.0
 
         for b in ("block_red", "block_blue", "block_purple"):
             self._set_free_body(b, (2.0, 2.0, CUBE_HALF_M))
@@ -286,30 +296,30 @@ class ElRobotToolEnv:
 
         if self.scene == "pick":
             (rx, ry), = self._sample_non_overlapping_xy(1, x_range=(0.17, 0.27), y_range=(-0.09, 0.09))
-            self._set_free_body("block_red", (rx, ry, CUBE_HALF_M))
+            self._set_free_body("block_red", (rx, ry, CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
             self._active_blocks = ["block_red"]
             self._active_pads = []
         elif self.scene == "arrange":
             pts = self._sample_non_overlapping_xy(4, x_range=(0.16, 0.28), y_range=(-0.11, 0.11), min_dist=0.065)
-            self._set_free_body("block_red", (pts[0][0], pts[0][1], CUBE_HALF_M))
-            self._set_free_body("block_blue", (pts[1][0], pts[1][1], CUBE_HALF_M))
+            self._set_free_body("block_red", (pts[0][0], pts[0][1], CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
+            self._set_free_body("block_blue", (pts[1][0], pts[1][1], CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
             self._set_mocap_body("pad_red", (pts[2][0], pts[2][1], 0.001))
             self._set_mocap_body("pad_purple", (pts[3][0], pts[3][1], 0.001))
             self._active_blocks = ["block_red", "block_blue"]
             self._active_pads = ["pad_red", "pad_purple"]
         elif self.scene == "hard":
             pts = self._sample_non_overlapping_xy(5, x_range=(0.16, 0.29), y_range=(-0.12, 0.12), min_dist=0.060)
-            self._set_free_body("block_red", (pts[0][0], pts[0][1], CUBE_HALF_M))
-            self._set_free_body("block_blue", (pts[1][0], pts[1][1], CUBE_HALF_M))
-            self._set_free_body("block_purple", (pts[2][0], pts[2][1], CUBE_HALF_M))
+            self._set_free_body("block_red", (pts[0][0], pts[0][1], CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
+            self._set_free_body("block_blue", (pts[1][0], pts[1][1], CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
+            self._set_free_body("block_purple", (pts[2][0], pts[2][1], CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
             self._set_mocap_body("pad_red", (pts[3][0], pts[3][1], 0.001))
             self._set_mocap_body("pad_purple", (pts[4][0], pts[4][1], 0.001))
             self._active_blocks = ["block_red", "block_blue", "block_purple"]
             self._active_pads = ["pad_red", "pad_purple"]
         elif self.scene == "ood":
             pts = self._sample_non_overlapping_xy(4, x_range=(0.16, 0.28), y_range=(-0.11, 0.11), min_dist=0.065)
-            self._set_free_body("block_red", (pts[0][0], pts[0][1], CUBE_HALF_M))
-            self._set_free_body("block_blue", (pts[1][0], pts[1][1], CUBE_HALF_M))
+            self._set_free_body("block_red", (pts[0][0], pts[0][1], CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
+            self._set_free_body("block_blue", (pts[1][0], pts[1][1], CUBE_HALF_M), yaw_rad=self._sample_cube_yaw())
             self._set_mocap_body("pad_red", (pts[2][0], pts[2][1], 0.001))
             self._set_mocap_body("pad_green", (pts[3][0], pts[3][1], 0.001))
             self._active_blocks = ["block_red", "block_blue"]
@@ -345,11 +355,13 @@ class ElRobotToolEnv:
         self,
         target_xyz: np.ndarray,
         q_init: np.ndarray | None = None,
-        max_iters: int = 140,
+        yaw_deg: float | None = None,
+        max_iters: int = 160,
         damping: float = 0.035,
         tol: float = 1.2e-3,
     ) -> np.ndarray:
-        """Solve 7-DOF ElRobot IK placing `pinch_site` at `target_xyz` with jaws pointing straight down (-Z)."""
+        """Solve 7-DOF ElRobot IK placing `pinch_site` at `target_xyz` with jaws pointing straight down (-Z)
+        and rotated around world +Z by `yaw_deg` (CCW viewed from above, clamped to [-90, +90])."""
         q = (
             self.data.qpos[self._arm_qpos_adr].copy()
             if q_init is None
@@ -359,9 +371,22 @@ class ElRobotToolEnv:
         if q_init is not None:
             q[0] = float(np.clip(math.atan2(target_xyz[1], max(0.05, target_xyz[0])), self._arm_lo[0], self._arm_hi[0]))
 
+        yaw_c = float(np.clip(self._gripper_yaw_deg if yaw_deg is None else yaw_deg, -90.0, 90.0))
+        yaw_rad = math.radians(yaw_c)
+
         self._ik_data.qpos[:] = self.data.qpos[:]
-        z_world_down = np.array([0.0, 0.0, -1.0])
-        x_world_fwd = np.array([1.0, 0.0, 0.0])
+        az = math.atan2(target_xyz[1], max(0.05, target_xyz[0]))
+        # Vertical (0 deg) for grasps/placements <= 8.5cm; gently pitch forward at higher Z
+        # so rev_motor_06 (+101 deg limit) never saturates while lifting or hovering.
+        des_pitch_deg = 0.0 if target_xyz[2] <= 0.085 else min(34.0, (target_xyz[2] - 0.085) * 320.0)
+        th = math.radians(des_pitch_deg)
+        f_des = np.array([math.sin(th) * math.cos(az), math.sin(th) * math.sin(az), -math.cos(th)], dtype=np.float64)
+        c_world = np.array([math.cos(yaw_rad), math.sin(yaw_rad), 0.0], dtype=np.float64)
+        c_des = c_world - float(np.dot(c_world, f_des)) * f_des
+        c_norm = float(np.linalg.norm(c_des))
+        target_cam_fwd = (c_des / c_norm) if c_norm > 1e-6 else np.array([math.cos(th) * math.cos(az), math.cos(th) * math.sin(az), math.sin(th)])
+        w_ori = 0.22 if target_xyz[2] <= 0.085 else 0.12
+
         jacp = np.zeros((3, self.model.nv), dtype=np.float64)
         jacr = np.zeros((3, self.model.nv), dtype=np.float64)
 
@@ -373,29 +398,29 @@ class ElRobotToolEnv:
             rot_g = self._ik_data.xmat[self._gripper_body_id].reshape(3, 3)
 
             err_pos = target_xyz - pos
-            # Gripper fingers extend along Gripper_Base local +Y -> align with world -Z
-            err_down = np.cross(rot_g[:, 1], z_world_down)
-            # Keep wrist camera side (local +Z) facing forward (+X) so wrist cam is upright
-            err_yaw = np.cross(rot_g[:, 2], x_world_fwd)
-            err_ori = err_down + 0.35 * err_yaw
+            # Gripper fingers extend along Gripper_Base local +Y -> align with f_des
+            err_down = np.cross(rot_g[:, 1], f_des)
+            # Rotate wrist camera side (local +Z) by yaw_deg CCW around world +Z
+            err_yaw = np.cross(rot_g[:, 2], target_cam_fwd)
+            err_ori = err_down + 0.55 * err_yaw
 
-            if np.linalg.norm(err_pos) < tol and np.linalg.norm(err_down) < 0.02:
+            if np.linalg.norm(err_pos) < tol and np.linalg.norm(err_down) < 0.02 and np.linalg.norm(err_yaw) < 0.03:
                 break
 
             mujoco.mj_jacSite(self.model, self._ik_data, jacp, jacr, self._pinch_site_id)
             jp = jacp[:, self._arm_dof_adr]  # (3, 7)
             jr = jacr[:, self._arm_dof_adr]  # (3, 7)
 
-            w_ori = 0.20
             J = np.vstack([jp, w_ori * jr])
             e = np.concatenate([err_pos, w_ori * err_ori])
 
             jjt = J @ J.T + (damping**2) * np.eye(J.shape[0])
             j_pinv = J.T @ np.linalg.inv(jjt)
-            # Null-space posture pull keeps 7-DOF arm cleanly elbow-up & avoids roll spin
+            # Null-space posture pull keeps 7-DOF arm cleanly elbow-up without fighting wrist yaw (q[6])
             null_proj = np.eye(7) - j_pinv @ J
             q_pref = self._q_nom.copy()
             q_pref[0] = float(np.clip(math.atan2(target_xyz[1], max(0.05, target_xyz[0])), self._arm_lo[0], self._arm_hi[0]))
+            q_pref[6] = q[6]
             dq = j_pinv @ e + 0.08 * (null_proj @ (q_pref - q))
             dq = np.clip(dq, -0.25, 0.25)
             q = np.clip(q + dq, self._arm_lo, self._arm_hi)
@@ -517,6 +542,7 @@ class ElRobotToolEnv:
             "robot": "normacore_elrobot_7dof",
             "ee_pos_xyz": [round(float(v), 4) for v in tcp_pos],
             "ee_quat_wxyz": [round(float(v), 4) for v in tcp_quat],
+            "gripper_yaw_deg": round(float(self._gripper_yaw_deg), 1),
             "gripper_closed_ratio": round(closed_ratio, 3),
             "joint_angles_rad": [round(float(v), 3) for v in qpos],
             "workspace_bounds": {
@@ -590,6 +616,49 @@ class ElRobotToolEnv:
             "wrist_camera_fk": self._camera_fk("handcam_rgb"),
         }
         self._record("move_to", {"x": x, "y": y, "z": z}, {"reached_xyz": meta["reached_xyz"]})
+        return meta, img
+
+    def rotate_gripper(
+        self,
+        yaw_deg: float,
+        interp_steps: int = 90,
+        settle_steps: int = 40,
+    ) -> tuple[dict[str, Any], np.ndarray]:
+        """Tool: Rotate gripper around vertical world +Z axis to `yaw_deg` in [-90, +90] (CCW from above).
+        Persists across subsequent `move_to()` calls so jaws stay aligned with rotated cubes."""
+        start_yaw = float(self._gripper_yaw_deg)
+        target_yaw = float(np.clip(float(yaw_deg), -90.0, 90.0))
+        self._gripper_yaw_deg = target_yaw
+        hold_xyz = self.data.sensor("pinch_pos").data.copy()
+
+        n_waypoints = max(3, int(math.ceil(abs(target_yaw - start_yaw) / 10.0)))
+        substeps_per_wp = max(8, interp_steps // n_waypoints)
+        q_curr = self.data.qpos[self._arm_qpos_adr].copy()
+        for wp_idx in range(1, n_waypoints + 1):
+            alpha = wp_idx / n_waypoints
+            wp_yaw = start_yaw + alpha * (target_yaw - start_yaw)
+            q_next = self._solve_ik(hold_xyz, q_init=q_curr, yaw_deg=wp_yaw)
+            for s in range(1, substeps_per_wp + 1):
+                beta = s / substeps_per_wp
+                self.data.ctrl[self._arm_act_ids] = (1.0 - beta) * q_curr + beta * q_next
+                self._step_physics()
+            q_curr = q_next
+
+        self.data.ctrl[self._arm_act_ids] = q_curr
+        for _ in range(settle_steps):
+            self._step_physics()
+        mujoco.mj_forward(self.model, self.data)
+
+        rot_g = self.data.xmat[self._gripper_body_id].reshape(3, 3)
+        actual_yaw_deg = math.degrees(math.atan2(float(rot_g[1, 2]), float(rot_g[0, 2])))
+        img = self._render_camera("handcam_rgb")
+        meta = {
+            "requested_yaw_deg": round(target_yaw, 1),
+            "actual_yaw_deg": round(actual_yaw_deg, 1),
+            "ee_pos_xyz": [round(float(v), 4) for v in self.data.sensor("pinch_pos").data],
+            "wrist_camera_fk": self._camera_fk("handcam_rgb"),
+        }
+        self._record("rotate_gripper", {"yaw_deg": target_yaw}, {"actual_yaw_deg": meta["actual_yaw_deg"]})
         return meta, img
 
     def look_overhead(
